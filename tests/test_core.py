@@ -1843,3 +1843,62 @@ def test_us_holidays_and_early_close():
         assert mh.current(datetime(2026, 12, 25, 10, 0, tzinfo=ET)) is None               # 성탄절
     finally:
         mh.ENABLED = old
+
+
+def test_discover_filters_picks_and_paper_trades(tmp_path):
+    import os
+    from autostock import discover as dc, web
+    day = 1764600000
+    def quote(sym, rng="5d", interval="5m"):
+        px = {"GOOD": 20.0, "TINY": 1.5, "CHASE": 10.0, "QQQ": 500.0}.get(sym)
+        if px is None:
+            return None
+        vol = 2_000_000 if sym != "TINY" else 100
+        bars = [(day + 300 * k, px, px * 1.01, px * 0.99, px, vol) for k in range(10)]
+        return {"meta": {}, "bars": bars}
+    book = dc.Book(str(tmp_path / "d"), 1400)
+    P = lambda s, b, st, tg: dc.Pick(symbol=s, name=s, theme="뇌-컴퓨터", thesis="근거", buy_below=b, stop=st, target=tg, confidence=0.6, horizon_days=20)
+    picks = dc.Picks(market_note="메모", picks=[P("good", 19.5, 18.0, 25.0), P("TINY", 1.4, 1.2, 2.0), P("CHASE", 11.0, 9.0, 14.0),
+                                                 P("NONE", 5, 4, 6), P("GOOD", 19, 18, 25)])
+    now = datetime(2026, 12, 1, 10, 0, tzinfo=ET)
+    rows = book.add_picks(picks, {"usd": 0.12, "search": 3}, now, quote)
+    why = {r["symbol"]: (r["ok"], r["why"]) for r in rows[::-1]}
+    assert why["GOOD"][0] and not why["TINY"][0] and "뒤쫓기" in why["CHASE"][1] and "시세 없음" in why["NONE"][1]
+    assert sum(r["symbol"] == "GOOD" for r in rows) == 2 and "이미" in rows[-1]["why"]                # 같은 종목 두 번은 거름
+    assert [o["symbol"] for o in book.s["orders"]] == ["GOOD"] and book.s["cost_usd"] == 0.12
+    # 저점(19.5) 아래로 내려오면 가상 매수 → 목표(25) 도달하면 매도
+    def dip(sym, rng="5d", interval="5m"):
+        if sym == "GOOD":
+            return {"meta": {}, "bars": [(day + 9000, 19.8, 19.9, 19.3, 19.6, 1)]}
+        return quote(sym, rng, interval)
+    book.s["checked"] = 0
+    book.step(now, dip)
+    pos = book.s["positions"]["GOOD"]
+    assert pos["entry"] == 19.5 and pos["qty"] == int(1e7 / 1400 * 0.10 / 19.5) and not book.s["orders"]
+    def up(sym, rng="5d", interval="5m"):
+        if sym == "GOOD":
+            return {"meta": {}, "bars": [(day + 99000, 24, 25.5, 23.9, 25.2, 1)]}
+        return quote(sym, rng, interval)
+    book.s["checked"] = 0
+    book.step(now + timedelta(days=2), up)
+    assert not book.s["positions"]
+    sm = book.summary(quote)
+    assert sm["n"] == 1 and sm["wins"] == 1 and sm["ret_pct"] > 0 and sm["sells"][0]["why"] == "목표 도달"
+    cfg = dataclasses.replace(Settings(), data_dir=str(tmp_path))
+    import autostock.discover as dmod
+    old = dmod.chart; dmod.chart = quote
+    try:
+        os.rename(tmp_path / "d", tmp_path / "discover")
+        page = web.render_ai(cfg, "t")
+    finally:
+        dmod.chart = old
+    assert "AI 발굴" in page and "GOOD" in page and "목표 도달" in page and "걸러짐" in page
+
+
+def test_discover_schedule_skips_holidays():
+    from autostock import discover as dc
+    assert dc.due(datetime(2026, 11, 30, 8, 50, tzinfo=ET), "") == "2026-11-30 08:45"
+    assert dc.due(datetime(2026, 11, 30, 8, 50, tzinfo=ET), "2026-11-30 08:45") == ""          # 같은 회차 한 번만
+    assert dc.due(datetime(2026, 11, 30, 11, 40, tzinfo=ET), "2026-11-30 08:45") == "2026-11-30 11:30"
+    assert dc.due(datetime(2026, 11, 26, 8, 50, tzinfo=ET), "") == ""                          # 추수감사절
+    assert dc.due(datetime(2026, 11, 28, 8, 50, tzinfo=ET), "") == ""                          # 토요일

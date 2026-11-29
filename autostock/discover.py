@@ -1,0 +1,294 @@
+"""AI 종목 발굴 (가상 포트폴리오).
+
+하루 3번(미국 동부 08:45 · 11:30 · 15:00, 휴장일 제외) Claude 가 웹 검색으로 '아직 덜 알려졌지만 오를 만한' 미국 상장 종목을
+찾는다 — 예: 비상장 유명 기업(뉴럴링크·앤트로픽·스페이스X 등)의 상장 협력사·부품사·비슷한 사업, 최근 상장 종목, 새 테마.
+후보마다 '저점' 매수가·손절가·목표가·보유 기간을 받고, 실제 시세로 걸러낸 뒤(가격·거래대금·매수가 위치),
+가상 포트폴리오가 그 가격 이하로 내려오면 사고 손절·목표·기간 만료에 판다. 성적은 같은 기간 QQQ 와 비교한다.
+
+실계좌 매수는 하지 않는다 (DISCOVER_LIVE_USD 는 자리만 있음 — 성적이 쌓이고 사용자가 켜기로 할 때 구현).
+기록: data/discover/state.json (현금·보유·대기 주문), picks.jsonl (추천과 API 사용량), trades.jsonl (체결).
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+import time
+import urllib.request
+from datetime import datetime, timedelta
+
+from pydantic import BaseModel, Field
+
+from . import market_hours
+
+log = logging.getLogger("discover")
+START_KRW = 10_000_000
+MAX_POS = 8
+POS_FRAC = 0.10                  # 종목당 자산의 10%
+ORDER_DAYS = 3                   # 매수 대기 주문 유효 기간(거래일 근사: 달력 4일)
+RUN_AT_ET = ((8, 45), (11, 30), (15, 0))
+PRICE = {"in": 4.0, "out": 20.0, "search": 10.0 / 1000}   # 기록용 비용 어림 (달러: 입력·출력 100만 토큰당, 검색 1회당)
+
+SYSTEM = """\
+당신은 미국 주식에서 '아직 크게 알려지지 않았지만 앞으로 오를 만한' 종목을 찾는 리서치 담당입니다.
+웹 검색으로 최근 2주 뉴스·공시·발표를 확인하고, 아래 조건을 지켜 후보를 0~5개 고르세요.
+
+찾는 방향:
+- 비상장 유명 기업(예: 뉴럴링크, 앤트로픽, 오픈AI, 스페이스X)과 거래·협력·납품하는 상장사, 또는 같은 사업을 하는 작은 상장사
+- 최근 1년 안에 상장한 기업 중 사업이 빠르게 크는 곳
+- 새로 뜨는 테마(뇌-컴퓨터 인터페이스, AI 인프라·전력, 우주, 양자, 원전·SMR, 로봇 등)의 초기 수혜주
+- 이미 시가총액이 매우 큰 유명 기업(엔비디아·애플 등)과 레버리지 ETF, 장외(OTC) 종목은 제외
+
+규칙:
+- 미국 거래소(NYSE·NASDAQ·NYSE American) 상장 종목의 티커만. 주가 2달러 이상, 하루 거래대금이 충분한 종목
+- 뒤쫓아 사지 말 것: buy_below 는 지금 가격 이하의 '저점' 가격(최근 지지선·눌림 구간)
+- stop 은 buy_below 보다 낮게, target 은 buy_below 보다 높게. 근거 없는 큰 목표 금지
+- 확실한 후보가 없으면 빈 목록이 낫다. 이미 보유·대기 중인 종목은 다시 추천하지 말 것
+- 근거(thesis)는 한국어 두세 문장, 어떤 뉴스에 근거했는지 포함"""
+
+
+class Pick(BaseModel):
+    symbol: str = Field(description="미국 상장 티커 (예: ABCD)")
+    name: str = Field(description="회사 이름")
+    theme: str = Field(description="테마 (한국어 짧게)")
+    thesis: str = Field(description="오를 만한 근거, 한국어 2~3문장, 근거 뉴스 포함")
+    buy_below: float = Field(description="이 가격 이하로 내려오면 매수 (달러, 지금가 이하)")
+    stop: float = Field(description="손절 가격 (달러, buy_below 보다 낮게)")
+    target: float = Field(description="목표 가격 (달러, buy_below 보다 높게)")
+    confidence: float = Field(description="확신도 0~1")
+    horizon_days: int = Field(description="예상 보유 기간(일), 5~60")
+
+
+class Picks(BaseModel):
+    market_note: str = Field(description="오늘 시장·테마 한 줄 요약 (한국어)")
+    picks: list[Pick] = Field(description="후보 0~5개")
+
+
+# ── 시세 (Yahoo) ───────────────────────────────────────────
+def chart(sym: str, rng: str = "5d", interval: str = "5m") -> dict | None:
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range={rng}&interval={interval}&includePrePost=false"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=15) as r:
+            res = (json.load(r).get("chart") or {}).get("result") or []
+    except Exception as e:
+        log.info("시세 실패 %s: %s", sym, e)
+        return None
+    if not res:
+        return None
+    j = res[0]; q = j["indicators"]["quote"][0]
+    bars = [(t, o, h, l, c, v or 0) for t, o, h, l, c, v in zip(j.get("timestamp") or [], q["open"], q["high"], q["low"], q["close"], q["volume"])
+            if c is not None and h is not None and l is not None]
+    return {"meta": j.get("meta") or {}, "bars": bars}
+
+
+def check(p: Pick, quote_fn=chart) -> tuple[bool, str, float | None]:
+    """실제 시세로 추천을 거른다. (통과, 사유, 지금가)."""
+    d = quote_fn(p.symbol.upper(), "1mo", "1d")
+    if not d or not d["bars"]:
+        return False, "시세 없음 (미국 상장 아님?)", None
+    last = d["bars"][-1][4]
+    vols = [b[4] * b[5] for b in d["bars"][-10:]]
+    dollar = sum(vols) / len(vols) if vols else 0
+    if last < 2:
+        return False, f"주가 ${last:.2f} < $2", last
+    if dollar < 3_000_000:
+        return False, f"하루 거래대금 ${dollar / 1e6:.1f}M 너무 작음", last
+    if not (p.stop < p.buy_below < p.target):
+        return False, "손절 < 매수가 < 목표 순서가 아님", last
+    if p.buy_below > last * 1.02:
+        return False, f"매수가 ${p.buy_below:.2f} 가 지금가 ${last:.2f} 보다 높음 (뒤쫓기)", last
+    if p.buy_below < last * 0.7:
+        return False, f"매수가가 지금가보다 30% 넘게 낮음 (올 일 없음)", last
+    return True, "", last
+
+
+# ── Claude 호출 ────────────────────────────────────────────
+def ask_claude(model: str, context: str, client=None) -> tuple[Picks, dict]:
+    import anthropic
+    client = client or anthropic.Anthropic(timeout=300.0, max_retries=1)
+    messages = [{"role": "user", "content": context}]
+    tools = [{"type": "web_search_20260209", "name": "web_search", "max_uses": 8}]
+    usage = {"in": 0, "out": 0, "search": 0}
+    for _ in range(4):                                    # 서버 검색 루프가 길면 pause_turn → 이어서 다시 요청
+        resp = client.messages.parse(model=model, max_tokens=16000, system=SYSTEM, tools=tools,
+                                     messages=messages, output_format=Picks)
+        u = resp.usage
+        usage["in"] += u.input_tokens or 0; usage["out"] += u.output_tokens or 0
+        stu = getattr(u, "server_tool_use", None)
+        usage["search"] += (getattr(stu, "web_search_requests", 0) or 0) if stu else 0
+        if resp.stop_reason == "pause_turn":
+            messages.append({"role": "assistant", "content": resp.content})
+            continue
+        if resp.stop_reason == "refusal":
+            raise ValueError("Claude 가 답하지 않음 (refusal)")
+        if resp.parsed_output is None:
+            raise ValueError(f"추천 응답 없음 (stop_reason={resp.stop_reason})")
+        usage["usd"] = round(usage["in"] / 1e6 * PRICE["in"] + usage["out"] / 1e6 * PRICE["out"] + usage["search"] * PRICE["search"], 4)
+        return resp.parsed_output, usage
+    raise ValueError("검색이 끝나지 않음 (pause_turn 반복)")
+
+
+# ── 가상 포트폴리오 ────────────────────────────────────────
+class Book:
+    def __init__(self, folder: str, usdkrw: float = 1400.0):
+        self.dir = folder
+        self.lock = threading.Lock()
+        os.makedirs(folder, exist_ok=True)
+        try:
+            with open(self.p("state.json"), encoding="utf-8") as f:
+                self.s = json.load(f)
+        except (FileNotFoundError, ValueError):
+            self.s = {"start": datetime.now().astimezone().isoformat(), "cash": START_KRW / usdkrw, "start_usd": START_KRW / usdkrw,
+                      "usdkrw": usdkrw, "positions": {}, "orders": [], "bench": None, "last_run": "", "cost_usd": 0.0}
+
+    def p(self, name: str) -> str:
+        return os.path.join(self.dir, name)
+
+    def save(self) -> None:
+        tmp = self.p("state.json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.s, f, ensure_ascii=False)
+        os.replace(tmp, self.p("state.json"))
+
+    def log(self, name: str, row: dict) -> None:
+        with open(self.p(name), "a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    def equity(self, prices: dict) -> float:
+        return self.s["cash"] + sum(x["qty"] * prices.get(s, x["entry"]) for s, x in self.s["positions"].items())
+
+    def context(self) -> str:
+        held = ", ".join(self.s["positions"]) or "없음"
+        wait = ", ".join(o["symbol"] for o in self.s["orders"]) or "없음"
+        return (f"오늘(미국 동부) {market_hours.now_et():%Y-%m-%d %H:%M}. 지금 보유: {held}. 매수 대기: {wait}.\n"
+                "웹 검색으로 최근 뉴스를 확인하고 조건에 맞는 후보를 골라 주세요.")
+
+    def add_picks(self, picks: Picks, usage: dict, now: datetime, quote_fn=chart) -> list[dict]:
+        out = []
+        for p in picks.picks[:5]:
+            sym = p.symbol.upper().strip()
+            if sym in self.s["positions"] or any(o["symbol"] == sym for o in self.s["orders"]):
+                out.append({**p.model_dump(), "symbol": sym, "ok": False, "why": "이미 보유·대기 중"})
+                continue
+            ok, why, last = check(p, quote_fn)
+            row = {**p.model_dump(), "symbol": sym, "ok": ok, "why": why, "last": last}
+            out.append(row)
+            if ok:
+                self.s["orders"].append({"symbol": sym, "buy_below": p.buy_below, "stop": p.stop, "target": p.target,
+                                         "horizon_days": max(5, min(60, p.horizon_days)), "ts": now.isoformat(),
+                                         "expires": (now + timedelta(days=ORDER_DAYS + 1)).isoformat(), "thesis": p.thesis,
+                                         "theme": p.theme, "confidence": p.confidence})
+        self.s["cost_usd"] = round(self.s.get("cost_usd", 0) + usage.get("usd", 0), 4)
+        self.log("picks.jsonl", {"ts": now.isoformat(), "note": picks.market_note, "usage": usage, "picks": out})
+        self.save()
+        return out
+
+    def step(self, now: datetime, quote_fn=chart) -> None:
+        """대기 주문 체결·만료, 보유 종목 손절·목표·기간 만료. 최근 5분봉 고가·저가로 판단."""
+        syms = {o["symbol"] for o in self.s["orders"]} | set(self.s["positions"])
+        if self.s.get("bench") is None:
+            d = quote_fn("QQQ", "1d", "5m")
+            if d and d["bars"]:
+                self.s["bench"] = {"QQQ": d["bars"][-1][4], "ts": now.isoformat()}
+        since = self.s.get("checked", 0)
+        prices = {}
+        for sym in syms:
+            d = quote_fn(sym, "5d", "5m")
+            if not d or not d["bars"]:
+                continue
+            new = [b for b in d["bars"] if b[0] > since] or d["bars"][-1:]
+            lo, hi, last = min(b[3] for b in new), max(b[2] for b in new), new[-1][4]
+            prices[sym] = last
+            pos = self.s["positions"].get(sym)
+            if pos:
+                why, px = None, None
+                if lo <= pos["stop"]: why, px = "손절", pos["stop"]
+                elif hi >= pos["target"]: why, px = "목표 도달", pos["target"]
+                elif now >= datetime.fromisoformat(pos["until"]): why, px = "보유 기간 끝", last
+                if why:
+                    self.s["cash"] += pos["qty"] * px
+                    pnl = (px / pos["entry"] - 1) * 100
+                    self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "sell", "symbol": sym, "qty": pos["qty"], "price": px,
+                                              "pnl_pct": round(pnl, 2), "why": why, "entry": pos["entry"], "entry_ts": pos["ts"]})
+                    del self.s["positions"][sym]
+            for o in [o for o in self.s["orders"] if o["symbol"] == sym]:
+                if lo <= o["buy_below"] and len(self.s["positions"]) < MAX_POS and sym not in self.s["positions"]:
+                    eq = self.equity(prices)
+                    qty = int(min(eq * POS_FRAC, self.s["cash"]) / o["buy_below"])
+                    if qty >= 1:
+                        self.s["cash"] -= qty * o["buy_below"]
+                        self.s["positions"][sym] = {"qty": qty, "entry": o["buy_below"], "stop": o["stop"], "target": o["target"],
+                                                    "ts": now.isoformat(), "until": (now + timedelta(days=o["horizon_days"])).isoformat(),
+                                                    "thesis": o["thesis"], "theme": o["theme"]}
+                        self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "buy", "symbol": sym, "qty": qty, "price": o["buy_below"]})
+                    self.s["orders"].remove(o)
+        self.s["orders"] = [o for o in self.s["orders"] if datetime.fromisoformat(o["expires"]) > now]
+        self.s["checked"] = time.time()
+        self.s["prices"] = {**self.s.get("prices", {}), **prices}
+        self.save()
+
+    def summary(self, quote_fn=chart) -> dict:
+        prices = self.s.get("prices", {})
+        eq = self.equity(prices)
+        trades = []
+        try:
+            with open(self.p("trades.jsonl"), encoding="utf-8") as f:
+                trades = [json.loads(x) for x in f if x.strip()]
+        except FileNotFoundError:
+            pass
+        sells = [t for t in trades if t["kind"] == "sell"]
+        bench = None
+        if self.s.get("bench"):
+            d = quote_fn("QQQ", "1d", "5m")
+            if d and d["bars"]:
+                bench = (d["bars"][-1][4] / self.s["bench"]["QQQ"] - 1) * 100
+        return {"equity_usd": eq, "ret_pct": (eq / self.s["start_usd"] - 1) * 100, "bench_pct": bench,
+                "krw": eq * self.s["usdkrw"], "wins": sum(t["pnl_pct"] > 0 for t in sells), "n": len(sells),
+                "positions": self.s["positions"], "orders": self.s["orders"], "sells": sells[-10:][::-1],
+                "cost_usd": self.s.get("cost_usd", 0.0), "start": self.s["start"], "prices": prices}
+
+    def last_picks(self, n: int = 3) -> list[dict]:
+        try:
+            with open(self.p("picks.jsonl"), encoding="utf-8") as f:
+                rows = [json.loads(x) for x in f if x.strip()]
+        except FileNotFoundError:
+            return []
+        return rows[-n:][::-1]
+
+
+def due(now_et: datetime, last_run: str) -> str:
+    """지금 돌릴 회차 이름(예: 2026-11-30 08:45) 또는 빈 문자열. 휴장일·주말 제외, 회차마다 한 번."""
+    if not market_hours.trading_day(now_et.date()):
+        return ""
+    for h, m in RUN_AT_ET:
+        t = now_et.replace(hour=h, minute=m, second=0, microsecond=0)
+        key = f"{t:%Y-%m-%d %H:%M}"
+        if t <= now_et < t + timedelta(minutes=50) and key > last_run:
+            return key
+    return ""
+
+
+def loop(cfg_fn, stop: threading.Event, every: float = 300) -> None:
+    """웹 서버 백그라운드: 정해진 때 Claude 로 발굴, 장중 5분마다 가상 체결."""
+    while not stop.is_set():
+        try:
+            cfg = cfg_fn()
+            book = Book(os.path.join(cfg.data_dir, "discover"), cfg.usdkrw)
+            now = market_hours.now_et()
+            key = due(now, book.s.get("last_run", ""))
+            if key and os.environ.get("ANTHROPIC_API_KEY"):
+                book.s["last_run"] = key; book.save()
+                try:
+                    picks, usage = ask_claude(cfg.model, book.context())
+                    rows = book.add_picks(picks, usage, now)
+                    log.info("AI 발굴 %s: 후보 %d개, 통과 %d개, 비용 약 $%.3f", key, len(rows), sum(r["ok"] for r in rows), usage.get("usd", 0))
+                except Exception as e:
+                    log.warning("AI 발굴 실패: %s", e)
+                    book.log("picks.jsonl", {"ts": now.isoformat(), "error": f"{type(e).__name__}: {e}"[:200], "picks": []})
+            d = now.date()
+            if market_hours.trading_day(d) and market_hours.OPEN <= now.time() < market_hours.close_time(d):
+                book.step(now)                                # 정규장 동안만 가상 체결
+        except Exception as e:
+            log.info("AI 발굴 루프 오류: %s", e)
+        stop.wait(every)

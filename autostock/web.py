@@ -151,7 +151,7 @@ def _next_open(cfg, now: datetime) -> str:
 
 def _nav(token: str, mode: str, running) -> str:
     e = html.escape
-    tabs = [("board", "차트")] + [(m, name + (" ●" if m in running else "")) for m, name in MODES.items()] + [("ext", "시간외")]
+    tabs = [("board", "차트")] + [(m, name + (" ●" if m in running else "")) for m, name in MODES.items()] + [("ext", "시간외"), ("ai", "AI 발굴")]
     return "".join(f"<a{' class=on' if m == mode else ''} href='/?k={e(token)}&mode={m}'>{e(n)}</a>" for m, n in tabs)
 
 
@@ -644,6 +644,50 @@ EXT_RESEARCH = (
     "큰 금액은 근거가 있는 정규장(한국시간 23:30~) 개장 범위 돌파·박스권 자동매매에 두세요.</div></section>")
 
 
+def render_ai(cfg, token: str, now: datetime | None = None) -> str:
+    """AI 발굴 탭: 가상 포트폴리오 성적(vs QQQ), 보유·대기 주문, 최근 추천과 걸러진 이유."""
+    from . import discover
+    e = html.escape
+    now = now or datetime.now(KST)
+    book = discover.Book(os.path.join(cfg.data_dir, "discover"), cfg.usdkrw)
+    sm = book.summary()
+    cls = lambda v: "up" if (v or 0) > 0 else "dn" if (v or 0) < 0 else "mut"
+    bench = "" if sm["bench_pct"] is None else f" · 같은 기간 QQQ <b class={cls(sm['bench_pct'])}>{sm['bench_pct']:+.2f}%</b>"
+    out = [f"<section class=card><div class=big2><b class={cls(sm['ret_pct'])}>{sm['ret_pct']:+.2f}%</b></div>"
+           f"<div class=sub>가상 1,000만원 → {sm['krw']:,.0f}원{bench}</div>"
+           f"<div class=sub>끝난 매매 {sm['n']}번 중 {sm['wins']}번 이익 · Claude 사용료 누적 약 ${sm['cost_usd']:.2f} · 시작 {e(sm['start'][:10])}</div>"
+           "<div class=note>하루 3번(미국 동부 08:45·11:30·15:00) Claude 가 웹 검색으로 아직 덜 알려진 종목을 찾고, 제시한 '저점' 가격에 오면 가상으로 삽니다. "
+           "손절·목표·보유 기간에 팝니다. 실계좌 매수는 하지 않습니다.</div></section>"]
+    rows = "".join(
+        f"<tr><td><b>{e(s_)}</b><div class=mutt style='font-size:12px'>{e(p['theme'])}</div></td><td class=r>{p['qty']}주 @ ${p['entry']:.2f}</td>"
+        f"<td class='r {cls(sm['prices'].get(s_, p['entry']) - p['entry'])}'>{(sm['prices'].get(s_, p['entry']) / p['entry'] - 1) * 100:+.1f}%</td>"
+        f"<td class=r>손절 ${p['stop']:.2f}<br>목표 ${p['target']:.2f}</td></tr>" for s_, p in sm["positions"].items())
+    out.append("<h2>보유</h2><section class=card>" + (f"<table>{rows}</table>" if rows else "<div class=note>없음</div>") + "</section>")
+    rows = "".join(f"<tr><td><b>{e(o['symbol'])}</b> <span class=mutt>{e(o['theme'])}</span><div style='font-size:12.5px'>{e(o['thesis'])}</div></td>"
+                   f"<td class=r>${o['buy_below']:.2f} 이하<br><span class=mutt>{e(o['expires'][5:10])}까지</span></td></tr>" for o in sm["orders"])
+    out.append("<h2>매수 대기 (저점 가격에 오면 삼)</h2><section class=card>" + (f"<table>{rows}</table>" if rows else "<div class=note>없음</div>") + "</section>")
+    if sm["sells"]:
+        rows = "".join(f"<tr><td>{e(t['ts'][5:16].replace('T', ' '))}</td><td><b>{e(t['symbol'])}</b></td><td class='r {cls(t['pnl_pct'])}'>{t['pnl_pct']:+.1f}%</td>"
+                       f"<td>{e(t['why'])}</td></tr>" for t in sm["sells"])
+        out.append(f"<h2>끝난 매매</h2><section class=card><table>{rows}</table></section>")
+    picks = []
+    for r in book.last_picks(3):
+        if r.get("error"):
+            picks.append(f"<div class=row><div class=t>{e(r['ts'][5:16].replace('T', ' '))}</div><div class=a>실패 · {e(r['error'])}</div></div>")
+            continue
+        items = "".join(f"<div style='margin:4px 0'><span class='tag {'buy' if p['ok'] else ''}'>{'대기 등록' if p['ok'] else '걸러짐'}</span> "
+                        f"<b>{e(p['symbol'])}</b> {e(p['name'])} · {e(p['theme'])} · 확신 {p['confidence']:.0%}"
+                        + (f" · <span class=mutt>{e(p['why'])}</span>" if p.get("why") else "")
+                        + f"<div class=mutt style='font-size:12.5px'>{e(p['thesis'])}</div></div>" for p in r["picks"]) or "<div class=note>후보 없음</div>"
+        picks.append(f"<div class=row><div class=t>{e(r['ts'][5:16].replace('T', ' '))}</div><div class=a>{e(r.get('note', ''))}{items}"
+                     f"<div class=mutt style='font-size:12px'>검색 {r['usage'].get('search', 0)}회 · 약 ${r['usage'].get('usd', 0):.3f}</div></div></div>")
+    out.append("<h2>최근 추천</h2><section class='card feed'>" + ("".join(picks) or "<div class=note>아직 없음 (다음 회차를 기다리는 중)</div>") + "</section>")
+    return ("<!doctype html><html lang=ko><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<meta name=referrer content=no-referrer><title>autostock AI 발굴</title>"
+            f"<style>{CSS}</style><main><header><h1>AI 발굴 (가상)</h1><span class=pill>{now:%m-%d %H:%M}</span></header>"
+            f"<nav>{_nav(token, 'ai', cfg.modes)}</nav>" + "".join(out) + "</main>")
+
+
 def render_board(cfg, token: str, now: datetime | None = None) -> str:
     """차트 탭: 봉 차트(분봉~일봉, 드래그·확대축소), 지지·저항·박스·추천 구간, 호가창. 주문 기능 없음."""
     e = html.escape
@@ -888,9 +932,12 @@ def make_handler(token: str):
             load_dotenv(override=True)   # 실행 중에 .env 가 바뀌어도 최신 설정으로 보여준다
             cfg = config.load()
             mode = q.get("mode", [cfg.mode])[0]
-            if mode not in MODES and mode not in ("ext", "board"):
+            if mode not in MODES and mode not in ("ext", "board", "ai"):
                 mode = cfg.mode
-            cfg = config.load("paper" if mode in ("ext", "board") else mode)   # 탭마다 그 모드의 자금·종목 설정으로 보여준다
+            cfg = config.load("paper" if mode in ("ext", "board", "ai") else mode)   # 탭마다 그 모드의 자금·종목 설정으로 보여준다
+            if mode == "ai":
+                self._send(render_ai(cfg, token).encode(), "text/html; charset=utf-8")
+                return
             if mode == "board":
                 if u.path == "/data":
                     sym = q.get("sym", ["SOXL"])[0]
@@ -995,6 +1042,8 @@ def main() -> int:
     threading.Thread(target=webdata.collector, args=(STORE, threading.Event()), daemon=True).start()
     threading.Thread(target=webdata.account_refresher, args=(threading.Event(),), daemon=True).start()
     threading.Thread(target=webdata.book_recorder, args=(threading.Event(),), daemon=True).start()
+    from . import discover
+    threading.Thread(target=discover.loop, args=(lambda: config.load("paper"), threading.Event()), daemon=True).start()
     from . import signals as sigbook
     threading.Thread(target=sigbook.labeler, args=(STORE, lambda: config.load().modes, config.load, threading.Event()),
                      daemon=True).start()
