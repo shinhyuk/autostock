@@ -1892,7 +1892,7 @@ def test_discover_filters_picks_and_paper_trades(tmp_path):
         page = web.render_ai(cfg, "t")
     finally:
         dmod.chart = old
-    assert "AI 발굴" in page and "GOOD" in page and "목표 도달" in page and "걸러짐" in page
+    assert "AI 추천 성적표" in page and "GOOD" in page and "가상 포트폴리오" in page and "주의: " in page
 
 
 def test_discover_schedule_skips_holidays():
@@ -1940,3 +1940,32 @@ def test_discover_live_book_places_real_orders_through_trader(tmp_path):
         fail_live.step(now + timedelta(minutes=5 * k), quote)
     assert not fail_live.s["orders"] and not fail_live.s["positions"]
     assert dc.YAHOO_EXCH["NYQ"] == "NYS" and dc.exch_code("GOOD", quote) == "NAS"
+
+
+def test_discover_track_scores_recommendations(tmp_path):
+    import os
+    from autostock import discover as dc, web
+    t0 = datetime(2026, 12, 1, 9, 0, tzinfo=ET).timestamp()
+    day = lambda k: t0 + 86400 * k + 3600 * 7
+    def quote(sym, rng="1y", interval="1d"):
+        if sym == "QQQ":
+            return {"meta": {}, "bars": [(t0 - 86400, 100, 100, 100, 100, 1)] + [(day(k), 100, 101, 99, 100 + k * 0.1, 1) for k in range(1, 30)]}
+        if sym == "WIN":     # 꾸준히 올라 5일째 목표(12) 돌파
+            return {"meta": {}, "bars": [(day(k), 10 + k * 0.3, 10 + k * 0.5, 10 + k * 0.2, 10 + k * 0.4, 1) for k in range(1, 30)]}
+        if sym == "LOSE":    # 바로 빠져 손절(9)
+            return {"meta": {}, "bars": [(day(k), 10 - k * 0.2, 10 - k * 0.1, 10 - k * 0.3, 10 - k * 0.25, 1) for k in range(1, 30)]}
+    folder = tmp_path / "discover"; folder.mkdir()
+    rec = {"ts": datetime.fromtimestamp(t0, ET).isoformat(), "note": "n", "usage": {"usd": 0.1, "search": 2}, "picks": [
+        {"symbol": "WIN", "name": "W", "theme": "우주", "thesis": "t", "buy_below": 9.8, "stop": 9.0, "target": 12.0, "confidence": .6, "horizon_days": 20, "ok": True, "why": "", "last": 10.0},
+        {"symbol": "LOSE", "name": "L", "theme": "양자", "thesis": "t", "buy_below": 9.8, "stop": 9.0, "target": 12.0, "confidence": .5, "horizon_days": 20, "ok": True, "why": "", "last": 10.0},
+        {"symbol": "XX", "name": "X", "theme": "-", "thesis": "t", "buy_below": 1, "stop": .5, "target": 2, "confidence": .1, "horizon_days": 5, "ok": False, "why": "시세 없음", "last": None}]}
+    (folder / "picks.jsonl").write_text(json.dumps(rec, ensure_ascii=False) + "\n")
+    res = dc.track(str(folder), quote)
+    by = {x["symbol"]: x for x in res["picks"]}
+    assert set(by) == {"WIN", "LOSE"}                                                  # 시세 없던 추천은 채점 안 함
+    assert by["WIN"]["first"] == "목표 먼저" and by["LOSE"]["first"] == "손절 먼저"
+    assert by["WIN"]["r5"] == pytest.approx((12.0 / 10 - 1) * 100) and by["WIN"]["x5"] > 0 and by["LOSE"]["x5"] < 0
+    assert by["LOSE"]["dip_hit"] and tuple(res["summary"]["beat5"]) == (50.0, 2) and tuple(res["summary"]["target_first"]) == (50.0, 2)
+    cfg = dataclasses.replace(Settings(), data_dir=str(tmp_path))
+    page = web.render_ai(cfg, "t")
+    assert "AI 추천 성적표" in page and "목표 ✓" in page and "손절 ✗" in page and "나스닥(QQQ)보다 더 오름" in page

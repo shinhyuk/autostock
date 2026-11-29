@@ -645,59 +645,53 @@ EXT_RESEARCH = (
 
 
 def render_ai(cfg, token: str, now: datetime | None = None) -> str:
-    """AI 발굴 탭: 가상 포트폴리오 성적(vs QQQ), 보유·대기 주문, 최근 추천과 걸러진 이유."""
+    """AI 발굴 탭: 추천만 하고, 그 추천이 맞았는지 기록한 성적표 (실제 매수 없음)."""
     from . import discover
     e = html.escape
     now = now or datetime.now(KST)
-    book = discover.Book(os.path.join(cfg.data_dir, "discover"), cfg.usdkrw)
-    sm = book.summary()
+    folder = os.path.join(cfg.data_dir, "discover")
+    book = discover.Book(folder, cfg.usdkrw)
+    tr = discover.load_track(folder) or {"summary": {"n": 0}, "picks": []}
+    sm = tr["summary"]
     cls = lambda v: "up" if (v or 0) > 0 else "dn" if (v or 0) < 0 else "mut"
-    bench = "" if sm["bench_pct"] is None else f" · 같은 기간 QQQ <b class={cls(sm['bench_pct'])}>{sm['bench_pct']:+.2f}%</b>"
-    out = [f"<section class=card><div class=big2><b class={cls(sm['ret_pct'])}>{sm['ret_pct']:+.2f}%</b></div>"
-           f"<div class=sub>가상 1,000만원 → {sm['krw']:,.0f}원{bench}</div>"
-           f"<div class=sub>끝난 매매 {sm['n']}번 중 {sm['wins']}번 이익 · Claude 사용료 누적 약 ${sm['cost_usd']:.2f} · 시작 {e(sm['start'][:10])}</div>"
-           "<div class=note>하루 3번(미국 동부 08:45·11:30·15:00) Claude 가 웹 검색으로 아직 덜 알려진 종목을 찾고, 제시한 '저점' 가격에 오면 가상으로 삽니다. "
-           "손절·목표·보유 기간에 팝니다. 실계좌 매수는 하지 않습니다.</div></section>"]
-    rows = "".join(
-        f"<tr><td><b>{e(s_)}</b><div class=mutt style='font-size:12px'>{e(p['theme'])}</div></td><td class=r>{p['qty']}주 @ ${p['entry']:.2f}</td>"
-        f"<td class='r {cls(sm['prices'].get(s_, p['entry']) - p['entry'])}'>{(sm['prices'].get(s_, p['entry']) / p['entry'] - 1) * 100:+.1f}%</td>"
-        f"<td class=r>손절 ${p['stop']:.2f}<br>목표 ${p['target']:.2f}</td></tr>" for s_, p in sm["positions"].items())
-    out.append("<h2>보유</h2><section class=card>" + (f"<table>{rows}</table>" if rows else "<div class=note>없음</div>") + "</section>")
-    rows = "".join(f"<tr><td><b>{e(o['symbol'])}</b> <span class=mutt>{e(o['theme'])}</span><div style='font-size:12.5px'>{e(o['thesis'])}</div></td>"
-                   f"<td class=r>${o['buy_below']:.2f} 이하<br><span class=mutt>{e(o['expires'][5:10])}까지</span></td></tr>" for o in sm["orders"])
-    out.append("<h2>매수 대기 (저점 가격에 오면 삼)</h2><section class=card>" + (f"<table>{rows}</table>" if rows else "<div class=note>없음</div>") + "</section>")
-    if sm["sells"]:
-        rows = "".join(f"<tr><td>{e(t['ts'][5:16].replace('T', ' '))}</td><td><b>{e(t['symbol'])}</b></td><td class='r {cls(t['pnl_pct'])}'>{t['pnl_pct']:+.1f}%</td>"
-                       f"<td>{e(t['why'])}</td></tr>" for t in sm["sells"])
-        out.append(f"<h2>끝난 매매</h2><section class=card><table>{rows}</table></section>")
-    lc = config.load("live")
-    if getattr(lc, "discover_live_krw", 0) > 0:          # 실계좌 장부
-        lb = discover.Book(os.path.join(lc.data_dir, "discover_live"), lc.usdkrw, lc.discover_live_krw, discover.LIVE_FRAC, discover.LIVE_MAX_POS)
-        ls = lb.summary()
-        rows = "".join(f"<tr><td><b>{e(s_)}</b></td><td class=r>{p['qty']}주 @ ${p['entry']:.2f}</td>"
-                       f"<td class='r {cls(ls['prices'].get(s_, p['entry']) - p['entry'])}'>{(ls['prices'].get(s_, p['entry']) / p['entry'] - 1) * 100:+.1f}%</td>"
-                       f"<td class=r>손절 ${p['stop']:.2f} · 목표 ${p['target']:.2f}</td></tr>" for s_, p in ls["positions"].items())
-        sells = "".join(f"<tr><td>{e(t['ts'][5:16].replace('T', ' '))}</td><td><b>{e(t['symbol'])}</b></td><td class='r {cls(t['pnl_pct'])}'>{t['pnl_pct']:+.1f}%</td><td>{e(t['why'])}</td></tr>"
-                        for t in ls["sells"])
-        out.insert(1, f"<h2>실계좌 (예산 {lc.discover_live_krw:,.0f}원)</h2><section class=card><div class=big2><b class={cls(ls['ret_pct'])}>{ls['ret_pct']:+.2f}%</b></div>"
-                      f"<div class=sub>{ls['krw']:,.0f}원 · 끝난 매매 {ls['n']}번 중 {ls['wins']}번 이익 · 대기 {len(ls['orders'])}개</div>"
-                      + (f"<table>{rows}</table>" if rows else "<div class=note>보유 없음</div>") + (f"<table>{sells}</table>" if sells else "")
-                      + "<div class=note>가상 장부와 같은 추천을 실제로 삽니다. 종목당 예산의 25%, 최대 4종목, 정규장에서만. 이 장부가 산 종목만 팝니다.</div></section>")
+    pct = lambda t: "–" if not t or t[0] is None else f"{t[0]:.0f}% <span class=mutt>({t[1]}개)</span>"
+    out = [f"<section class=card><div class=big2>추천 {sm['n']}개 채점 중</div>"
+           "<table><tr><th></th><th class=r>1일</th><th class=r>5일</th><th class=r>20일</th><th class=r>60일</th></tr>"
+           "<tr><td>나스닥(QQQ)보다 더 오름</td>" + "".join(f"<td class=r>{pct(sm.get(f'beat{h}'))}</td>" for h in discover.HORIZONS) + "</tr>"
+           "<tr><td>추천가보다 오름</td>" + "".join(f"<td class=r>{pct(sm.get(f'up{h}'))}</td>" for h in discover.HORIZONS) + "</tr>"
+           "<tr><td>평균 수익</td>" + "".join(f"<td class='r {cls(sm.get(f'avg{h}'))}'>{sm.get(f'avg{h}', 0):+.1f}%</td>" if sm.get(f"up{h}", (None, 0))[1] else "<td class=r>–</td>"
+                                       for h in discover.HORIZONS) + "</tr></table>"
+           f"<div class=sub>목표가에 먼저 닿음: {pct(sm.get('target_first'))} · 제시한 저점 가격까지 내려온 적 있음: {pct(sm.get('dip_hit'))}</div>"
+           "<div class=note>하루 3번(미국 동부 08:45·11:30·15:00) Claude 가 웹 검색으로 아직 덜 알려진 종목을 추천합니다. 실제로 사지 않고, "
+           "추천 때 가격을 기준으로 그 뒤 1·5·20·60 거래일 수익과 나스닥 대비 성적, 목표·손절 중 먼저 닿은 쪽을 한 시간마다 다시 채점해 기록합니다.</div></section>"]
+    rows = []
+    for x in tr["picks"][:40]:
+        cells = "".join(f"<td class='r {cls(x.get(f'r{h}'))}'>{x[f'r{h}']:+.1f}%</td>" if f"r{h}" in x else "<td class=r>–</td>" for h in (5, 20))
+        badge = {"목표 먼저": "<span class='tag buy'>목표 ✓</span>", "손절 먼저": "<span class='tag sell'>손절 ✗</span>"}.get(x.get("first"), "<span class=tag>진행 중</span>")
+        rows.append(f"<tr><td>{e(x['ts'][5:10])}</td><td><b>{e(x['symbol'])}</b> {badge}<div class=mutt style='font-size:12px'>{e(x['theme'])} · ${x['ref']:.2f}"
+                    f" → 목표 ${x['target']:.2f} / 손절 ${x['stop']:.2f}</div></td>"
+                    f"<td class='r {cls(x.get('now'))}'>{x.get('now', 0):+.1f}%</td>{cells}</tr>")
+    out.append("<h2>추천별 결과</h2><section class=card><table><tr><th>날짜</th><th>종목</th><th class=r>지금까지</th><th class=r>5일</th><th class=r>20일</th></tr>"
+               + ("".join(rows) or "<tr><td colspan=5 class=note>아직 없음</td></tr>") + "</table></section>")
     picks = []
     for r in book.last_picks(3):
         if r.get("error"):
             picks.append(f"<div class=row><div class=t>{e(r['ts'][5:16].replace('T', ' '))}</div><div class=a>실패 · {e(r['error'])}</div></div>")
             continue
-        items = "".join(f"<div style='margin:4px 0'><span class='tag {'buy' if p['ok'] else ''}'>{'대기 등록' if p['ok'] else '걸러짐'}</span> "
-                        f"<b>{e(p['symbol'])}</b> {e(p['name'])} · {e(p['theme'])} · 확신 {p['confidence']:.0%}"
-                        + (f" · <span class=mutt>{e(p['why'])}</span>" if p.get("why") else "")
+        items = "".join(f"<div style='margin:6px 0'><b>{e(p['symbol'])}</b> {e(p['name'])} · {e(p['theme'])} · 확신 {p['confidence']:.0%}"
+                        + (f" · ${p['last']:.2f}" if p.get("last") else "")
+                        + f"<div style='font-size:12.5px'>저점 ${p['buy_below']:.2f} 이하 · 목표 ${p['target']:.2f} · 손절 ${p['stop']:.2f} · {p['horizon_days']}일</div>"
+                        + (f"<div class=mutt style='font-size:12px'>주의: {e(p['why'])}</div>" if p.get("why") else "")
                         + f"<div class=mutt style='font-size:12.5px'>{e(p['thesis'])}</div></div>" for p in r["picks"]) or "<div class=note>후보 없음</div>"
         picks.append(f"<div class=row><div class=t>{e(r['ts'][5:16].replace('T', ' '))}</div><div class=a>{e(r.get('note', ''))}{items}"
                      f"<div class=mutt style='font-size:12px'>검색 {r['usage'].get('search', 0)}회 · 약 ${r['usage'].get('usd', 0):.3f}</div></div></div>")
     out.append("<h2>최근 추천</h2><section class='card feed'>" + ("".join(picks) or "<div class=note>아직 없음 (다음 회차를 기다리는 중)</div>") + "</section>")
+    ps = book.summary()
+    out.append(f"<details><summary>참고: 가상 포트폴리오 (저점에 사고 손절·목표에 판다면)</summary><div class=sub>가상 1,000만원 → {ps['krw']:,.0f}원 "
+               f"({ps['ret_pct']:+.2f}%) · 끝난 매매 {ps['n']}번 중 {ps['wins']}번 이익 · Claude 사용료 누적 약 ${ps['cost_usd']:.2f}</div></details>")
     return ("<!doctype html><html lang=ko><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
             "<meta name=referrer content=no-referrer><title>autostock AI 발굴</title>"
-            f"<style>{CSS}</style><main><header><h1>AI 발굴 (가상)</h1><span class=pill>{now:%m-%d %H:%M}</span></header>"
+            f"<style>{CSS}</style><main><header><h1>AI 추천 성적표</h1><span class=pill>{now:%m-%d %H:%M}</span></header>"
             f"<nav>{_nav(token, 'ai', cfg.modes)}</nav>" + "".join(out) + "</main>")
 
 

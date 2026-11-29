@@ -378,6 +378,12 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                 except Exception as e:
                     log.warning("AI 발굴 실패: %s", e)
                     book.log("picks.jsonl", {"ts": now.isoformat(), "error": f"{type(e).__name__}: {e}"[:200], "picks": []})
+            if time.time() - book.s.get("tracked", 0) > 3600:   # 추천 성적표는 한 시간마다 다시 채점
+                try:
+                    track(book.dir)
+                except Exception as e:
+                    log.info("추천 채점 실패: %s", e)
+                book.s["tracked"] = time.time(); book.save()
             d = now.date()
             if market_hours.trading_day(d) and market_hours.OPEN <= now.time() < market_hours.close_time(d):
                 book.step(now)                                # 정규장 동안만 가상 체결
@@ -386,3 +392,94 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
         except Exception as e:
             log.info("AI 발굴 루프 오류: %s", e)
         stop.wait(every)
+
+
+# ── 추천 성적표: 추천만 하고, 그 뒤 실제로 맞았는지 기록 ─────────────
+HORIZONS = (1, 5, 20, 60)        # 거래일
+
+
+def score_pick(p: dict, bars: list, qqq: list, t0: float) -> dict:
+    """추천 시점(t0, 초) 이후 일봉으로 성적 계산. bars/qqq: [(초, 시가, 고가, 저가, 종가, 거래량)] 일봉.
+    기준가 = 추천 때 가격(last). 결과: N일 뒤 수익·QQQ 대비, 목표/손절 중 먼저 닿은 것, 저점 매수가 도달 여부, 최고·최저."""
+    ref = p.get("last")
+    after = [b for b in bars if b[0] > t0]
+    qa = [b for b in qqq if b[0] > t0]
+    out = {"days": len(after)}
+    if not ref or not after:
+        return out
+    q0 = next((b[4] for b in reversed(qqq) if b[0] <= t0), qa[0][1] if qa else None)
+    for h in HORIZONS:
+        if len(after) >= h:
+            r = (after[h - 1][4] / ref - 1) * 100
+            out[f"r{h}"] = round(r, 2)
+            if q0 and len(qa) >= h:
+                out[f"x{h}"] = round(r - (qa[h - 1][4] / q0 - 1) * 100, 2)      # QQQ 를 이긴 만큼
+    out["now"] = round((after[-1][4] / ref - 1) * 100, 2)
+    out["max"] = round((max(b[2] for b in after) / ref - 1) * 100, 2)
+    out["min"] = round((min(b[3] for b in after) / ref - 1) * 100, 2)
+    out["dip_hit"] = any(b[3] <= p["buy_below"] for b in after)
+    first = "진행 중"
+    for b in after:
+        hs, ht = b[3] <= p["stop"], b[2] >= p["target"]
+        if hs or ht:
+            first = "손절 먼저" if hs else "목표 먼저"   # 같은 날 둘 다면 보수적으로 손절
+            break
+    out["first"] = first
+    return out
+
+
+def track(folder: str, quote_fn=chart) -> dict:
+    """picks.jsonl 의 모든 추천(시세가 있던 것)을 채점해 track.json 에 저장하고 돌려준다."""
+    rows = []
+    try:
+        with open(os.path.join(folder, "picks.jsonl"), encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                for p in r.get("picks") or []:
+                    if p.get("last"):
+                        rows.append({**p, "ts": r["ts"]})
+    except FileNotFoundError:
+        pass
+    cache: dict[str, list] = {}
+    def daily(sym):
+        if sym not in cache:
+            d = quote_fn(sym, "1y", "1d")
+            cache[sym] = d["bars"] if d else []
+        return cache[sym]
+    qqq = daily("QQQ")
+    seen, out = set(), []
+    for p in rows:
+        key = (p["symbol"], p["ts"][:10])
+        if key in seen:                               # 같은 날 같은 종목은 한 번만 채점
+            continue
+        seen.add(key)
+        t0 = datetime.fromisoformat(p["ts"]).timestamp()
+        out.append({"ts": p["ts"], "symbol": p["symbol"], "name": p.get("name", ""), "theme": p.get("theme", ""),
+                    "thesis": p.get("thesis", ""), "confidence": p.get("confidence"), "ok": p.get("ok"), "ref": p["last"],
+                    "buy_below": p["buy_below"], "stop": p["stop"], "target": p["target"],
+                    **score_pick(p, daily(p["symbol"]), qqq, t0)})
+    def rate(key, cond):
+        v = [x for x in out if key in x]
+        return (sum(cond(x[key]) for x in v) / len(v) * 100, len(v)) if v else (None, 0)
+    done = [x for x in out if x.get("first") in ("목표 먼저", "손절 먼저")]
+    summ = {"n": len(out), "updated": datetime.now().astimezone().isoformat(),
+            **{f"beat{h}": rate(f"x{h}", lambda v: v > 0) for h in HORIZONS},
+            **{f"up{h}": rate(f"r{h}", lambda v: v > 0) for h in HORIZONS},
+            **{f"avg{h}": (sum(x[f"r{h}"] for x in out if f"r{h}" in x) / max(1, sum(f"r{h}" in x for x in out))) for h in HORIZONS},
+            "target_first": (sum(x["first"] == "목표 먼저" for x in done) / len(done) * 100 if done else None, len(done)),
+            "dip_hit": rate("dip_hit", bool)}
+    res = {"summary": summ, "picks": out[::-1]}
+    with open(os.path.join(folder, "track.json"), "w", encoding="utf-8") as f:
+        json.dump(res, f, ensure_ascii=False)
+    return res
+
+
+def load_track(folder: str) -> dict | None:
+    try:
+        with open(os.path.join(folder, "track.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return None
