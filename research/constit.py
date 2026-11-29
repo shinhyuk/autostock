@@ -127,10 +127,11 @@ NQ_OK = True
 def walk_forward(days, step, h, thr_list, warm=5, lam=50.0):
     """그 전 날들로만 릿지 회귀 학습 → 오늘 매 봉 예측. 방향 적중률과, 예측이 thr 넘을 때 h분 보유 매매 결과."""
     k = max(1, h // step)
+    feats = [f for f in FEATS if any(np.isfinite(d["F"][f]).any() for d in days)]   # 자료에 없는 특징(예: 나스닥 선물) 빼기
     preds = []
     for i in range(warm, len(days)):
         tr = days[:i]
-        X = np.vstack([np.c_[[d["F"][f] for f in FEATS]].T for d in tr]); y = np.concatenate([d["T"][h] for d in tr])
+        X = np.vstack([np.c_[[d["F"][f] for f in feats]].T for d in tr]); y = np.concatenate([d["T"][h] for d in tr])
         m = np.isfinite(X).all(1) & np.isfinite(y)
         X, y = X[m], y[m]
         if len(y) < 200: continue
@@ -138,7 +139,7 @@ def walk_forward(days, step, h, thr_list, warm=5, lam=50.0):
         Z = (X - mu) / sd
         wv = np.linalg.solve(Z.T @ Z + lam * np.eye(Z.shape[1]), Z.T @ (y - y.mean()))
         d = days[i]
-        Xt = np.c_[[d["F"][f] for f in FEATS]].T
+        Xt = np.c_[[d["F"][f] for f in feats]].T
         p = ((Xt - mu) / sd) @ wv + y.mean()
         preds.append((d, p))
     # 방향 적중

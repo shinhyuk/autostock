@@ -503,3 +503,13 @@ SOXL 로 판단, 내려갔으면 SOXL / 올랐으면 SOXS 실제 봉으로 체�
 **유럽 반도체(ASML·ASM·BESI) 9시 ET 움직임**: 미국 갭과 상관 +0.6~0.7 이지만 그건 SOXL 개장 전 가격에 이미 반영. 개장 뒤 흐름과는 0 → 버림.
 **FINRA 공매도 거래 비율 (1년)**: 다음 날과 상관 |0.07| 이하. 구간별로 SOXL·SOXS·NVDA 방향이 서로 엇갈려 우연으로 봄 → 버림 (FINRA 는 과거 파일을 계속 공개하므로 따로 모을 필요 없음).
 **옵션 자료**: CBOE 는 자동 요청을 막고(403), Yahoo 옵션은 로그인 세션이 필요 → 키가 있는 업체(예: Tradier 개발자 계정, Massive 옵션)로 나중에.
+
+### 2년치 검증 실행 방법 (Massive 키, 11/29 준비)
+키는 클라우드 환경 변수 `massive_api_key`(대소문자 무관)에 있고 `api.massive.com` 은 허용 도메인. 새 세션에서:
+```
+python research/fetch_massive.py <작업폴더>/long1 <작업폴더>/long5      # SOXL·SOXS·SOXX·NVDA·AVGO·AMD·TQQQ·TSM·MU, 2년, 약 20분
+python research/longcheck.py <작업폴더>/long1                           # 실계좌 규칙 3가지를 분기별로
+python research/probsize.py <작업폴더>/long1 <작업폴더>/long5           # 금액·분할 방식
+python research/openrev.py <작업폴더>/long1 <작업폴더>/long5            # 개장 쏠림 되돌림 전체 격자
+```
+규칙은 2026년 9~11월로 만들었으므로 그 전 분기들이 처음 보는 자료 — 분기별로 일관되는지가 핵심.
