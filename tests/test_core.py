@@ -1902,3 +1902,41 @@ def test_discover_schedule_skips_holidays():
     assert dc.due(datetime(2026, 11, 30, 11, 40, tzinfo=ET), "2026-11-30 08:45") == "2026-11-30 11:30"
     assert dc.due(datetime(2026, 11, 26, 8, 50, tzinfo=ET), "") == ""                          # 추수감사절
     assert dc.due(datetime(2026, 11, 28, 8, 50, tzinfo=ET), "") == ""                          # 토요일
+
+
+def test_discover_live_book_places_real_orders_through_trader(tmp_path):
+    from autostock import discover as dc
+    day = 1764600000
+    calls = []
+    def trader(side, sym, qty, ref):
+        calls.append((side, sym, qty, ref))
+        return (qty, ref * (1.003 if side == "buy" else 0.997))
+    seq = {"px": 19.4}
+    def quote(sym, rng="5d", interval="5m"):
+        px = seq["px"] if sym == "GOOD" else 500.0
+        return {"meta": {"exchangeName": "NMS"}, "bars": [(day + 300 * len(calls) + 1, px, px + 0.1, px - 0.2, px, 1_000_000)]}
+    paper = dc.Book(str(tmp_path / "p"), 1400)
+    live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, dc.LIVE_FRAC, dc.LIVE_MAX_POS, trader)
+    paper.s["orders"].append({"symbol": "GOOD", "buy_below": 19.5, "stop": 18.0, "target": 25.0, "horizon_days": 20,
+                              "ts": "x", "expires": "2099-01-01T00:00:00+00:00", "thesis": "t", "theme": "t", "confidence": .5})
+    dc.mirror(paper, live, 0)
+    now = datetime(2026, 12, 1, 10, 0, tzinfo=ET)
+    live.step(now, quote)
+    budget_usd = 1_000_000 / 1400
+    assert calls[0][:2] == ("buy", "GOOD") and calls[0][2] == int(budget_usd * 0.25 / 19.4)
+    pos = live.s["positions"]["GOOD"]
+    assert abs(pos["entry"] - 19.4 * 1.003) < 1e-9 and not live.s["orders"]
+    seq["px"] = 17.5                                                                     # 손절 아래 → 실제 매도
+    live.step(now + timedelta(hours=1), quote)
+    assert calls[-1][0] == "sell" and calls[-1][2] == pos["qty"] and not live.s["positions"]
+    sm = live.summary(quote)
+    assert sm["n"] == 1 and sm["wins"] == 0
+    # 실제 주문이 실패하면 대기 주문을 유지하고, 세 번 실패하면 포기
+    fail_live = dc.Book(str(tmp_path / "f"), 1400, 1_000_000, dc.LIVE_FRAC, dc.LIVE_MAX_POS, lambda *a: None)
+    dc.mirror(paper, fail_live, 0)
+    seq["px"] = 19.4
+    for k in range(3):
+        fail_live.s["checked"] = 0
+        fail_live.step(now + timedelta(minutes=5 * k), quote)
+    assert not fail_live.s["orders"] and not fail_live.s["positions"]
+    assert dc.YAHOO_EXCH["NYQ"] == "NYS" and dc.exch_code("GOOD", quote) == "NAS"

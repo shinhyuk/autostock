@@ -670,6 +670,19 @@ def render_ai(cfg, token: str, now: datetime | None = None) -> str:
         rows = "".join(f"<tr><td>{e(t['ts'][5:16].replace('T', ' '))}</td><td><b>{e(t['symbol'])}</b></td><td class='r {cls(t['pnl_pct'])}'>{t['pnl_pct']:+.1f}%</td>"
                        f"<td>{e(t['why'])}</td></tr>" for t in sm["sells"])
         out.append(f"<h2>끝난 매매</h2><section class=card><table>{rows}</table></section>")
+    lc = config.load("live")
+    if getattr(lc, "discover_live_krw", 0) > 0:          # 실계좌 장부
+        lb = discover.Book(os.path.join(lc.data_dir, "discover_live"), lc.usdkrw, lc.discover_live_krw, discover.LIVE_FRAC, discover.LIVE_MAX_POS)
+        ls = lb.summary()
+        rows = "".join(f"<tr><td><b>{e(s_)}</b></td><td class=r>{p['qty']}주 @ ${p['entry']:.2f}</td>"
+                       f"<td class='r {cls(ls['prices'].get(s_, p['entry']) - p['entry'])}'>{(ls['prices'].get(s_, p['entry']) / p['entry'] - 1) * 100:+.1f}%</td>"
+                       f"<td class=r>손절 ${p['stop']:.2f} · 목표 ${p['target']:.2f}</td></tr>" for s_, p in ls["positions"].items())
+        sells = "".join(f"<tr><td>{e(t['ts'][5:16].replace('T', ' '))}</td><td><b>{e(t['symbol'])}</b></td><td class='r {cls(t['pnl_pct'])}'>{t['pnl_pct']:+.1f}%</td><td>{e(t['why'])}</td></tr>"
+                        for t in ls["sells"])
+        out.insert(1, f"<h2>실계좌 (예산 {lc.discover_live_krw:,.0f}원)</h2><section class=card><div class=big2><b class={cls(ls['ret_pct'])}>{ls['ret_pct']:+.2f}%</b></div>"
+                      f"<div class=sub>{ls['krw']:,.0f}원 · 끝난 매매 {ls['n']}번 중 {ls['wins']}번 이익 · 대기 {len(ls['orders'])}개</div>"
+                      + (f"<table>{rows}</table>" if rows else "<div class=note>보유 없음</div>") + (f"<table>{sells}</table>" if sells else "")
+                      + "<div class=note>가상 장부와 같은 추천을 실제로 삽니다. 종목당 예산의 25%, 최대 4종목, 정규장에서만. 이 장부가 산 종목만 팝니다.</div></section>")
     picks = []
     for r in book.last_picks(3):
         if r.get("error"):
@@ -1043,7 +1056,8 @@ def main() -> int:
     threading.Thread(target=webdata.account_refresher, args=(threading.Event(),), daemon=True).start()
     threading.Thread(target=webdata.book_recorder, args=(threading.Event(),), daemon=True).start()
     from . import discover
-    threading.Thread(target=discover.loop, args=(lambda: config.load("paper"), threading.Event()), daemon=True).start()
+    threading.Thread(target=discover.loop, args=(lambda: config.load("paper"), threading.Event(), 300, lambda: config.load("live")),
+                     daemon=True).start()
     from . import signals as sigbook
     threading.Thread(target=sigbook.labeler, args=(STORE, lambda: config.load().modes, config.load, threading.Event()),
                      daemon=True).start()

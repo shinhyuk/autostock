@@ -5,8 +5,10 @@
 후보마다 '저점' 매수가·손절가·목표가·보유 기간을 받고, 실제 시세로 걸러낸 뒤(가격·거래대금·매수가 위치),
 가상 포트폴리오가 그 가격 이하로 내려오면 사고 손절·목표·기간 만료에 판다. 성적은 같은 기간 QQQ 와 비교한다.
 
-실계좌 매수는 하지 않는다 (DISCOVER_LIVE_USD 는 자리만 있음 — 성적이 쌓이고 사용자가 켜기로 할 때 구현).
-기록: data/discover/state.json (현금·보유·대기 주문), picks.jsonl (추천과 API 사용량), trades.jsonl (체결).
+실계좌: LIVE__DISCOVER_LIVE_KRW(예산, 0=끔)가 있으면 같은 추천을 실계좌 장부(data/discover_live)에도 걸어 두고,
+저점에 오면 한국투자증권으로 실제 매수, 손절·목표·기간 만료에 실제 매도한다. 종목당 예산의 25%, 최대 4종목,
+정규장에서만, 이 장부가 산 종목만 판다(봇의 SOXL/SOXS 나 사용자가 직접 산 종목은 건드리지 않음).
+기록: data/discover*/state.json (현금·보유·대기 주문), picks.jsonl (추천과 API 사용량), trades.jsonl (체결).
 """
 from __future__ import annotations
 
@@ -131,15 +133,18 @@ def ask_claude(model: str, context: str, client=None) -> tuple[Picks, dict]:
 
 # ── 가상 포트폴리오 ────────────────────────────────────────
 class Book:
-    def __init__(self, folder: str, usdkrw: float = 1400.0):
+    def __init__(self, folder: str, usdkrw: float = 1400.0, start_krw: float = START_KRW, frac: float = POS_FRAC,
+                 max_pos: int = MAX_POS, trader=None):
+        """trader(side, symbol, qty, ref_price) → (체결 수량, 체결가) 또는 None. 없으면 가상 체결."""
         self.dir = folder
+        self.frac, self.max_pos, self.trader = frac, max_pos, trader
         self.lock = threading.Lock()
         os.makedirs(folder, exist_ok=True)
         try:
             with open(self.p("state.json"), encoding="utf-8") as f:
                 self.s = json.load(f)
         except (FileNotFoundError, ValueError):
-            self.s = {"start": datetime.now().astimezone().isoformat(), "cash": START_KRW / usdkrw, "start_usd": START_KRW / usdkrw,
+            self.s = {"start": datetime.now().astimezone().isoformat(), "cash": start_krw / usdkrw, "start_usd": start_krw / usdkrw,
                       "usdkrw": usdkrw, "positions": {}, "orders": [], "bench": None, "last_run": "", "cost_usd": 0.0}
 
     def p(self, name: str) -> str:
@@ -206,6 +211,16 @@ class Book:
                 if lo <= pos["stop"]: why, px = "손절", pos["stop"]
                 elif hi >= pos["target"]: why, px = "목표 도달", pos["target"]
                 elif now >= datetime.fromisoformat(pos["until"]): why, px = "보유 기간 끝", last
+                if why and self.trader:                       # 실계좌: 실제로 팔고 체결가로 기록 (안 팔리면 다음에 다시)
+                    got = self.trader("sell", sym, pos["qty"], last)
+                    if not got:
+                        why = None
+                    else:
+                        q_, px = got
+                        if q_ < pos["qty"]:
+                            pos["qty"] -= q_; self.s["cash"] += q_ * px
+                            self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "sell_part", "symbol": sym, "qty": q_, "price": px})
+                            why = None
                 if why:
                     self.s["cash"] += pos["qty"] * px
                     pnl = (px / pos["entry"] - 1) * 100
@@ -213,15 +228,28 @@ class Book:
                                               "pnl_pct": round(pnl, 2), "why": why, "entry": pos["entry"], "entry_ts": pos["ts"]})
                     del self.s["positions"][sym]
             for o in [o for o in self.s["orders"] if o["symbol"] == sym]:
-                if lo <= o["buy_below"] and len(self.s["positions"]) < MAX_POS and sym not in self.s["positions"]:
+                if lo <= o["buy_below"] and len(self.s["positions"]) < self.max_pos and sym not in self.s["positions"]:
                     eq = self.equity(prices)
-                    qty = int(min(eq * POS_FRAC, self.s["cash"]) / o["buy_below"])
+                    entry = o["buy_below"]
+                    qty = int(min(eq * self.frac, self.s["cash"]) / entry)
+                    if qty >= 1 and self.trader:              # 실계좌: 지금가 근처 지정가로 실제 매수 (저점 아래로 내려온 뒤라 지금가 ≤ 대략 저점)
+                        if last > entry * 1.01:
+                            continue                          # 이미 저점 위로 반등 → 다음 기회까지 대기 주문 유지
+                        got = self.trader("buy", sym, int(min(eq * self.frac, self.s["cash"]) / last), last)
+                        qty, entry = got if got else (0, entry)
+                        if not qty:
+                            o["fails"] = o.get("fails", 0) + 1
+                            if o["fails"] >= 3:               # 세 번 안 되면 그 추천은 포기
+                                self.s["orders"].remove(o)
+                                self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "give_up", "symbol": sym})
+                        if not qty:
+                            continue
                     if qty >= 1:
-                        self.s["cash"] -= qty * o["buy_below"]
-                        self.s["positions"][sym] = {"qty": qty, "entry": o["buy_below"], "stop": o["stop"], "target": o["target"],
+                        self.s["cash"] -= qty * entry
+                        self.s["positions"][sym] = {"qty": qty, "entry": entry, "stop": o["stop"], "target": o["target"],
                                                     "ts": now.isoformat(), "until": (now + timedelta(days=o["horizon_days"])).isoformat(),
                                                     "thesis": o["thesis"], "theme": o["theme"]}
-                        self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "buy", "symbol": sym, "qty": qty, "price": o["buy_below"]})
+                        self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "buy", "symbol": sym, "qty": qty, "price": entry})
                     self.s["orders"].remove(o)
         self.s["orders"] = [o for o in self.s["orders"] if datetime.fromisoformat(o["expires"]) > now]
         self.s["checked"] = time.time()
@@ -257,6 +285,46 @@ class Book:
         return rows[-n:][::-1]
 
 
+YAHOO_EXCH = {"NMS": "NAS", "NGM": "NAS", "NCM": "NAS", "NAS": "NAS", "NYQ": "NYS", "NYS": "NYS",
+              "ASE": "AMS", "PCX": "AMS", "AMX": "AMS", "BATS": "AMS"}
+
+
+def exch_code(sym: str, quote_fn=chart) -> str | None:
+    """Yahoo 거래소 이름 → 한국투자증권 시세 코드(NAS/NYS/AMS). 모르면 None(주문 안 함)."""
+    d = quote_fn(sym, "1d", "1d")
+    return YAHOO_EXCH.get(((d or {}).get("meta") or {}).get("exchangeName", "")) if d else None
+
+
+def kis_trader(broker, quote_fn=chart):
+    """한국투자증권 실주문 함수. 종목의 거래소를 Yahoo 에서 알아내 주문 코드표에 넣고 사고판다."""
+    from .brokers import kis
+
+    def trade(side: str, sym: str, qty: int, ref: float):
+        if qty < 1:
+            return None
+        if sym not in kis.EXCD_QUOTE:
+            code = exch_code(sym, quote_fn)
+            if not code:
+                log.warning("AI 발굴 실매매: %s 거래소를 몰라 주문 안 함", sym)
+                return None
+            kis.EXCD_QUOTE[sym] = code
+        try:
+            f = broker.buy(sym, qty, ref) if side == "buy" else broker.sell(sym, qty, ref)
+        except Exception as e:
+            log.warning("AI 발굴 실매매 %s %s 실패: %s", side, sym, e)
+            return None
+        return (f.qty, f.price) if f else None
+    return trade
+
+
+def mirror(paper: Book, live: Book, since: int) -> None:
+    """가상 장부에 새로 걸린 대기 주문을 실계좌 장부에도 건다 (같은 종목이 이미 있으면 건너뜀)."""
+    for o in paper.s["orders"][since:]:
+        if o["symbol"] not in live.s["positions"] and all(x["symbol"] != o["symbol"] for x in live.s["orders"]):
+            live.s["orders"].append(dict(o))
+    live.save()
+
+
 def due(now_et: datetime, last_run: str) -> str:
     """지금 돌릴 회차 이름(예: 2026-11-30 08:45) 또는 빈 문자열. 휴장일·주말 제외, 회차마다 한 번."""
     if not market_hours.trading_day(now_et.date()):
@@ -269,7 +337,27 @@ def due(now_et: datetime, last_run: str) -> str:
     return ""
 
 
-def loop(cfg_fn, stop: threading.Event, every: float = 300) -> None:
+LIVE_FRAC, LIVE_MAX_POS = 0.25, 4
+_live = {}
+
+
+def live_book(live_cfg_fn):
+    """실계좌 장부 (예산이 0 이면 None). 한국투자증권 실전 키가 있어야 한다."""
+    try:
+        lc = live_cfg_fn()
+    except Exception:
+        return None
+    budget = getattr(lc, "discover_live_krw", 0) or 0
+    if budget <= 0 or not lc.kis_real.ok or len(lc.kis_real.account_no) != 8:
+        return None
+    if "trader" not in _live:
+        from .brokers.kis import KISBroker
+        from . import webdata
+        _live["trader"] = kis_trader(KISBroker(webdata._client(lc, lc.kis_real), lc.kis_real.account_no, lc.kis_real.account_product))
+    return Book(os.path.join(lc.data_dir, "discover_live"), lc.usdkrw, budget, LIVE_FRAC, LIVE_MAX_POS, _live["trader"])
+
+
+def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) -> None:
     """웹 서버 백그라운드: 정해진 때 Claude 로 발굴, 장중 5분마다 가상 체결."""
     while not stop.is_set():
         try:
@@ -277,11 +365,15 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300) -> None:
             book = Book(os.path.join(cfg.data_dir, "discover"), cfg.usdkrw)
             now = market_hours.now_et()
             key = due(now, book.s.get("last_run", ""))
+            live = live_book(live_cfg_fn) if live_cfg_fn else None
             if key and os.environ.get("ANTHROPIC_API_KEY"):
                 book.s["last_run"] = key; book.save()
                 try:
                     picks, usage = ask_claude(cfg.model, book.context())
+                    n0 = len(book.s["orders"])
                     rows = book.add_picks(picks, usage, now)
+                    if live:
+                        mirror(book, live, n0)
                     log.info("AI 발굴 %s: 후보 %d개, 통과 %d개, 비용 약 $%.3f", key, len(rows), sum(r["ok"] for r in rows), usage.get("usd", 0))
                 except Exception as e:
                     log.warning("AI 발굴 실패: %s", e)
@@ -289,6 +381,8 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300) -> None:
             d = now.date()
             if market_hours.trading_day(d) and market_hours.OPEN <= now.time() < market_hours.close_time(d):
                 book.step(now)                                # 정규장 동안만 가상 체결
+                if live:
+                    live.step(now)                            # 실계좌 장부: 실제 주문
         except Exception as e:
             log.info("AI 발굴 루프 오류: %s", e)
         stop.wait(every)
