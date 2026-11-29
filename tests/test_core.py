@@ -1058,8 +1058,9 @@ def _osc(t0, n, base, amp):
 def _ext_history(path):
     """매일 애프터 16:00 에 박스 하단으로 내려왔다가 다음 5분에 +1% 넘게 오르는 가짜 5분봉 40일."""
     rows, d = [], datetime(2026, 9, 1, tzinfo=ET)
+    from autostock import market_hours as _mh
     while len({r[0] // 86400 for r in rows}) < 40:
-        if d.weekday() < 5:
+        if _mh.trading_day(d.date()):
             t = d.replace(hour=15, minute=0)
             for i in range(12):                              # 위·아래 경계에 번갈아 닿는 옆걸음
                 hl = (101, 99.8) if i % 2 == 0 else (100.2, 99)
@@ -1819,3 +1820,26 @@ def test_signal_simulate_stop_take_and_pending():
     assert r["exit"] == "손절" and abs(r["pct"] - (-2.0 - 0.6)) < 1e-9
     flat = [[t0 + k * 60000, 30.0, 30.1, 29.9, 30.05, 1] for k in range(10)]
     assert sb.simulate(sig, flat, t0 + 600000) is None                                     # 2시간이 아직 안 지남
+
+
+def test_us_holidays_and_early_close():
+    from autostock import market_hours as mh, extbox
+    old = mh.ENABLED
+    try:
+        mh.ENABLED = ("regular", "pre", "post", "day")
+        tg = datetime(2026, 11, 26, 11, 0, tzinfo=ET)                     # 추수감사절: 정규·프리·애프터 모두 닫힘
+        assert mh.current(tg) is None and extbox.session(tg) is None
+        assert extbox.next_session(tg)[1].astimezone(mh.KST).strftime("%m-%d %H:%M") == "11-27 10:00"  # 금요일 주간거래
+        mh.ENABLED = ("regular",)
+        assert mh.next_open(tg).strftime("%m-%d %H:%M") == "11-27 09:30"
+        mh.ENABLED = ("regular", "pre", "post", "day")
+        bf = datetime(2026, 11, 27, 12, 30, tzinfo=ET)                    # 다음 날 조기폐장: 13:00 마감
+        s = mh.current(bf)
+        assert s.name == "regular" and s.close.hour == 13 and mh.minutes_to_close(bf) == 30
+        assert mh.current(datetime(2026, 11, 27, 13, 30, tzinfo=ET)).name == "post"
+        assert extbox.session(datetime(2026, 11, 27, 17, 30, tzinfo=ET)) is None          # 애프터도 17:00 에 끝
+        assert mh.current(datetime(2026, 11, 28, 11, 0, tzinfo=ET)) is None               # 토요일
+        assert mh.current(datetime(2026, 11, 30, 10, 0, tzinfo=ET)).name == "regular"     # 월요일 정상
+        assert mh.current(datetime(2026, 12, 25, 10, 0, tzinfo=ET)) is None               # 성탄절
+    finally:
+        mh.ENABLED = old

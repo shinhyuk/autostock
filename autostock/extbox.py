@@ -16,6 +16,7 @@ import time
 import urllib.request
 from datetime import datetime, time as dtime, timedelta
 from zoneinfo import ZoneInfo
+from . import market_hours
 
 log = logging.getLogger("extbox")
 ET = ZoneInfo("America/New_York")
@@ -39,15 +40,17 @@ def _candidates(now: datetime):
     t = now.astimezone(ET)
     for off in range(-1, 7):
         d = t.date() + timedelta(days=off)
-        if d.weekday() >= 5:
+        if not market_hours.trading_day(d):
             continue
         for name, (a, b) in SESS.items():
+            if name == "post":                     # 조기폐장일은 애프터마켓도 일찍 열고 일찍 닫음
+                a, b = market_hours.close_time(d), market_hours.post_close_time(d)
             yield name, datetime.combine(d, a, ET), datetime.combine(d, b, ET)
         yield "day", datetime.combine(d, DAY_OPEN_KST, KST).astimezone(ET), datetime.combine(d, DAY_CLOSE_ET, ET)
 
 
 def session(now: datetime):
-    """지금이 프리·애프터·주간거래면 (이름, 시작, 끝), 아니면 None. 미국 휴장일은 모른다."""
+    """지금이 프리·애프터·주간거래면 (이름, 시작, 끝), 아니면 None. 미국 휴장일·조기폐장 반영 (market_hours 달력)."""
     return next(((n, o, c) for n, o, c in _candidates(now) if o <= now < c), None)
 
 

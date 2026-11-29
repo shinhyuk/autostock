@@ -1243,7 +1243,7 @@ class Engine:
                 return "handoff"
             self._check_overrides(now)
             if not is_open(now):
-                if exit_when_closed and (now.weekday() >= 5 or now.time() >= CLOSE
+                if exit_when_closed and (not market_hours.trading_day(now.date()) or now.time() >= market_hours.close_time(now.date())
                                          or minutes_since_open(now) < -120):
                     log.info("장 종료(또는 개장까지 2시간 이상) — 실행 종료")
                     return "closed"
