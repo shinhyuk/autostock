@@ -48,12 +48,17 @@ function draw(){if(!D||!D.bars||D.bars.length<2){ctx.clearRect(0,0,cv.width,cv.h
  for(const c of vis){const [t,o,h,l,cl,v]=B[c],col=cl>=o?up:dn,x=X(c);ctx.fillStyle=col;ctx.globalAlpha=.3;const vv=(v||0)/vmax*vh;ctx.fillRect(x-w/2,vt+vh-vv,w,vv);ctx.globalAlpha=1;
   ctx.strokeStyle=col;ctx.beginPath();ctx.moveTo(x,Y(h));ctx.lineTo(x,Y(l));ctx.stroke();if(bw>=2.5)ctx.fillRect(x-w/2,Math.min(Y(o),Y(cl)),w,Math.max(Math.abs(Y(o)-Y(cl)),1))}
  if(D.vwap){ctx.strokeStyle=vw;ctx.lineWidth=1.5;ctx.beginPath();let st=false;for(const c of vis){const v=D.vwap[c];if(v==null){st=false;continue}if(!st){ctx.moveTo(X(c),Y(v));st=true}else ctx.lineTo(X(c),Y(v))}ctx.stroke();ctx.lineWidth=1}
+ // 참고선: 수평(방향 없음)이 이겼을 때, 방향 있는 방식 중 가장 잘 맞힌 것을 옅은 점선으로
+ if(fc&&fc.alt&&fc.alt.pts&&fc.alt.pts.length>1){const ap=fc.alt.pts;ctx.strokeStyle=vw;ctx.globalAlpha=.45;ctx.lineWidth=1.3;ctx.setLineDash([3,4]);ctx.beginPath();
+  ap.forEach((p,k)=>{const x=X(colOf(p[0])),y=Y(p[1]);k?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.stroke();ctx.setLineDash([]);ctx.globalAlpha=1;ctx.lineWidth=1;
+  const e=ap[ap.length-1],ex=Math.max(4,Math.min(X(colOf(e[0])),pw-215));ctx.fillStyle=vw;ctx.font='11px system-ui';
+  ctx.fillText('참고: '+fc.alt.label+(Number.isFinite(fc.alt.dir)?' · 방향 적중 '+Math.round(fc.alt.dir)+'%':''),ex,Y(e[1])-6)}
  // 예상선: 세기만큼 진하게
  if(fpts.length){const st=fc.strength||0,x0=fs[0];ctx.fillStyle=vw;ctx.globalAlpha=.06+.1*st;ctx.beginPath();ctx.moveTo(X(x0),Y(fs[1]));fpts.forEach(p=>ctx.lineTo(X(p[0]),Y(p[2][1])));
   for(let k=fpts.length-1;k>=0;k--)ctx.lineTo(X(fpts[k][0]),Y(fpts[k][2][0]));ctx.closePath();ctx.fill();ctx.globalAlpha=.35+.65*st;ctx.strokeStyle=vw;ctx.lineWidth=1.4+2.6*st;if(!st)ctx.setLineDash([5,3]);
   ctx.beginPath();ctx.moveTo(X(x0),Y(fs[1]));fpts.forEach(p=>ctx.lineTo(X(p[0]),Y(p[1])));ctx.stroke();ctx.setLineDash([]);ctx.lineWidth=1;ctx.globalAlpha=1;
   const nowX=X(L-1)+bw/2;if(nowX<pw){ctx.strokeStyle=line;ctx.setLineDash([2,3]);ctx.beginPath();ctx.moveTo(nowX,0);ctx.lineTo(nowX,H-pb);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle=vw;ctx.font='bold 11px system-ui';
-   ctx.fillText((fc.model=='flat'?'예상: 방향 없음':'예상')+(fc.acc&&Number.isFinite(fc.acc.dir)&&fc.model!='flat'?' · 적중 '+Math.round(fc.acc.dir)+'%':''),nowX+4,14);ctx.font='11px system-ui'}}
+   ctx.fillText((fc.model=='flat'?'예상: 방향 없음 (오르내림 반반)':'예상')+(fc.acc&&Number.isFinite(fc.acc.dir)&&fc.model!='flat'?' · 적중 '+Math.round(fc.acc.dir)+'%':''),nowX+4,14);ctx.font='11px system-ui'}}
  // 가로선 (이름은 왼쪽, 가격표는 오른쪽 · 겹치면 비켜 그림)
  const tags=[];for(const ln of D.lines||[]){if(ln.v<lo||ln.v>hi)continue;const col=lc[ln.k]||mut,y=Y(ln.v);ctx.strokeStyle=col;ctx.lineWidth=1.4;ctx.setLineDash(ln.k=='entry'?[2,3]:['box','bxl','bxs'].includes(ln.k)?[2,4]:[6,4]);
   ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(pw,y);ctx.stroke();ctx.setLineDash([]);ctx.lineWidth=1;ctx.fillStyle=col;ctx.font='bold 11px system-ui';ctx.strokeStyle=card;ctx.lineWidth=3;ctx.strokeText(ln.l,4,y-4);ctx.fillText(ln.l,4,y-4);ctx.lineWidth=1;ctx.font='11px system-ui';tags.push([y,usd(ln.v),col])}

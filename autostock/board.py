@@ -696,10 +696,16 @@ class Recorder:
                     mid = lc[i] + d * min(k, cap)
                     line.append(round(float(math.exp(mid)), 4))
                     band.append([round(float(math.exp(mid + q[1] - q[2])), 4), round(float(math.exp(mid + q[3] - q[2])), 4)])
+                alt = None
+                if pick == "flat":                            # 수평이 이겨도, 방향 있는 방식 중 가장 잘 맞힌 것을 참고선으로 남김
+                    dirs = {c: v for c, v in sc.items() if not c.startswith("_") and c != "flat" and v["n"] >= 20 and v["dir"] is not None}
+                    an = max(dirs, key=lambda c: dirs[c]["dir"]) if dirs else "mom20x0.5"
+                    da, ca = _cand_drift(lc, i, an)
+                    alt = {"model": an, "line": [round(float(math.exp(lc[i] + da * min(k, ca))), 4) for k in range(1, len(line) + 1)]}
                 if line:
                     rows.append({"t": int(b[-1][0]), "p0": float(b[-1][4]), "h": len(line), "step": stepms, "model": pick,
                                  "w": round(st["w"], 3), "pred": {c: round(v, 6) for c, v in pred.items()},
-                                 "line": line, "band": band, "lo50": band[-1][0], "hi50": band[-1][1]})
+                                 "line": line, "band": band, "lo50": band[-1][0], "hi50": band[-1][1], **({"alt": alt} if alt else {})})
                     changed = True
             if changed:
                 self._save(key)
@@ -767,6 +773,11 @@ class Recorder:
                     ghost.append([t, round(prev, 4), round(max(prev, v) + sd, 4), round(min(prev, v) - sd, 4), round(v, 4), int(j == 0)])
                     prev = v
             ghost = ghost[-2000:]
+        alt_view = None
+        if last.get("alt"):
+            a = last["alt"]; am = sc.get(a["model"], {})
+            alt_view = {"label": CLABEL.get(a["model"], a["model"]), "dir": am.get("dir"), "n": am.get("n", 0),
+                        "pts": [[last["t"], last["p0"]]] + [[last["t"] + (k + 1) * last["step"], v] for k, v in enumerate(a["line"])]}
         far = []
         if last["band"]:
             lo, hi = last["band"][-1]
@@ -784,7 +795,7 @@ class Recorder:
                         "models": {c: {"err": round(v["err"], 3), "dir": v["dir"] and round(v["dir"]), "label": CLABEL.get(c, c)}
                                    for c, v in sc.items() if not c.startswith("_")}},
                 "strength": max(0.0, min(1.0, ((m.get("dir") or 50) - 50) / 20)) if last["model"] != "flat" else 0.0,
-                "past": past, "ghost": ghost}
+                "past": past, "ghost": ghost, "alt": alt_view}
 
     def loop(self, stop: threading.Event, recent_fn=None, every: float = 30) -> None:
         while not stop.is_set():
