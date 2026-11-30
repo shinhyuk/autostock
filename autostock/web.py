@@ -12,7 +12,7 @@ import json
 import os
 import time
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
@@ -155,6 +155,11 @@ def _nav(token: str, mode: str, running) -> str:
     return "".join(f"<a{' class=on' if m == mode else ''} href='/?k={e(token)}&mode={m}'>{e(n)}</a>" for m, n in tabs)
 
 
+def trade_day(ts: str):
+    """거래가 속한 미국 거래일: 미국 동부 20:00 이후(주간거래)는 다음 날로 센다. 프리·정규·애프터는 그날."""
+    return (datetime.fromisoformat(ts).astimezone(market_hours.ET) + timedelta(hours=4)).date()
+
+
 KIND_KO = {"fade": "개장 되돌림", "orb": "돌파", "box": "박스권"}
 
 
@@ -265,8 +270,16 @@ def render(cfg, mode: str, token: str, now: datetime | None = None) -> str:
     if mode != "paper" and tests and not tests[-1].get("ok"):
         out.append(_test_status(cfg, mode, events, live))          # 주문 테스트가 실패했을 때만 위에 크게
 
-    # ── 오늘 손익
-    total = s["realized_usd"] + (unreal or 0)
+    # ── 오늘 손익: 세션(주간·프리·정규·애프터)과 상관없이 미국 거래일 하루 전체 (주간거래는 그다음 거래일로 셈)
+    tday = trade_day
+    trips0, _ = webdata.round_trips(events, cfg.fee_pct)
+    day = tday(datetime.now(market_hours.ET).isoformat())
+    if not market_hours.trading_day(day):                        # 주말·휴장일이면 직전 거래일
+        while not market_hours.trading_day(day):
+            day -= timedelta(days=1)
+    tdone = [t for t in trips0 if t["pnl"] is not None and tday(t["sell_ts"]) == day]
+    day_real = sum(t["pnl"] for t in tdone)
+    total = day_real + (unreal or 0)
     target, limit = cfg.target_usd, cfg.max_loss_usd
     pct = total / cfg.capital_usd * 100 if cfg.capital_usd else 0
     span = target + limit
@@ -276,18 +289,20 @@ def render(cfg, mode: str, token: str, now: datetime | None = None) -> str:
     color = "var(--up)" if total > 0 else "var(--dn)"
     key = s.get("date") or ""
     sname = {"D": "주간거래", "P": "프리마켓", "A": "애프터마켓"}.get(key[-1:], "정규장") if key else ""
-    out.append(f"<section class='card hero'><div class=k>{'이번 세션' if len(cfg.sessions) > 1 else '오늘'} 손익"
-               f"{' · 평가 포함' if unreal is not None else ''}{' · ' + sname if key else ''}</div>"
+    out.append(f"<section class='card hero'><div class=k>오늘 손익 (미국 {day.month}/{day.day} 거래일 전체)"
+               f"{' · 보유 평가 포함' if unreal is not None else ''}</div>"
                f"<div class='big {cls(total)}'>{arrow(total)} {won(total)}</div>"
                f"<div class=sub>운용금 대비 {pct:+.2f}%{f' · 총액 대비 {total / total_usd * 100:+.2f}%' if mode != 'paper' and total_usd else ''}</div>"
                f"<div class=meter role=img aria-label='손실한도와 목표 사이 현재 위치'><i style='left:{lo:.1f}%;width:{hi - lo:.1f}%;background:{color}'></i>"
                f"<b style='left:{zero:.1f}%'></b></div>"
                f"<div class=ends><span>-{cfg.daily_max_loss_krw / 1e4:,.0f}만</span><span>+{cfg.daily_target_krw / 1e4:,.0f}만</span></div>"
-               f"<div class=stats><div><div class=k>거래</div><div class=v>{s['trades']}회</div></div>"
-               f"<div><div class=k>승 / 패</div><div class=v>{s['wins']} / {s['losses']}</div></div>"
+               f"<div class=stats><div><div class=k>거래</div><div class=v>{len(tdone)}회</div></div>"
+               f"<div><div class=k>승 / 패</div><div class=v>{sum(t['pnl'] > 0 for t in tdone)} / {sum(t['pnl'] <= 0 for t in tdone)}</div></div>"
                f"<div><div class=k>{'봇 운용 자산' if mode != 'paper' else '현재 자산'}</div><div class=v>{equity * fx / 1e4:,.1f}만</div></div></div>"
                + (f"<div class=note>누적 실현 <b class='{cls(led['realized_usd'])}'>{won(led['realized_usd'])}</b> · {led.get('trades', 0)}건"
                   f" · {_kst(led['start'], '%m-%d')}부터</div>" if led else "")
+               + (f"<div class=note>지금 {sname} 세션만 보면 {won(s['realized_usd'])} (일일 목표·손실 한도는 세션마다 따로 셈)</div>"
+                  if key and len(cfg.sessions) > 1 else "")
                + (f"<div class='note warnt'>멈춤: {e(s['halted'])}</div>" if s["halted"] else "") + "</section>")
 
     # ── 보유 종목

@@ -2000,3 +2000,13 @@ def test_discover_long_term_picks_tracked(tmp_path):
     cfg = dataclasses.replace(Settings(), data_dir=str(tmp_path))
     page = web.render_ai(cfg, "t")
     assert "장기 추천 (미래 대장주 후보)" in page and "LEAD" in page and "접을 때" in page
+
+
+def test_trade_day_groups_all_sessions_of_one_us_day():
+    from autostock import web
+    d = lambda s: web.trade_day(s).isoformat()
+    assert d("2026-11-30T05:00:00-05:00") == "2026-11-30"          # 프리마켓
+    assert d("2026-11-30T10:00:00-05:00") == "2026-11-30"          # 정규장
+    assert d("2026-11-30T18:30:00-05:00") == "2026-11-30"          # 애프터마켓
+    assert d("2026-11-29T21:00:00-05:00") == "2026-11-30"          # 주간거래 (한국 11/30 오전 11시) → 그 다음 미국 거래일
+    assert d("2026-11-30T11:00:00+09:00") == "2026-11-30"          # 한국 시각으로 적힌 주간거래 기록도 같음
