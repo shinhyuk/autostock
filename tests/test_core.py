@@ -1969,3 +1969,34 @@ def test_discover_track_scores_recommendations(tmp_path):
     cfg = dataclasses.replace(Settings(), data_dir=str(tmp_path))
     page = web.render_ai(cfg, "t")
     assert "AI 추천 성적표" in page and "목표 ✓" in page and "손절 ✗" in page and "나스닥(QQQ)보다 더 오름" in page
+
+
+def test_discover_long_term_picks_tracked(tmp_path):
+    import os
+    from autostock import discover as dc, web
+    t0 = datetime(2026, 1, 5, 12, 30, tzinfo=ET).timestamp()
+    day = lambda k: t0 + 86400 * k
+    def quote(sym, rng="5y", interval="1d"):
+        if sym == "QQQ":
+            return {"meta": {}, "bars": [(t0 - 86400, 100, 100, 100, 100, 1)] + [(day(k), 100, 100, 100, 100 + k * 0.05, 1) for k in range(1, 300)]}
+        if sym == "LEAD":
+            return {"meta": {}, "bars": [(t0 - 86400, 20, 20, 20, 20, 1)] + [(day(k), 20, 20, 20, 20 + k * 0.1, 1) for k in range(1, 300)]}
+        return None
+    folder = str(tmp_path / "discover")
+    lp = dc.LongPicks(note="n", picks=[dc.LongPick(symbol="lead", name="Lead Co", theme="뇌-컴퓨터", thesis="t", moat="m", catalysts="c", risks="r",
+                                                   invalidation="i", buy_zone_low=18, buy_zone_high=21, horizon_years=3, confidence=.6),
+                                       dc.LongPick(symbol="NOPE", name="N", theme="-", thesis="t", moat="m", catalysts="c", risks="r",
+                                                   invalidation="i", buy_zone_low=1, buy_zone_high=2, horizon_years=2, confidence=.3)])
+    now_quote = lambda sym, rng="1mo", interval="1d": ({"meta": {}, "bars": [(t0 - 86400, 20, 20, 20, 20, 1)]} if sym == "LEAD" else None)
+    rows = dc.add_long(folder, lp, {"usd": .2}, datetime.fromtimestamp(t0, ET), now_quote)   # 추천 시점 가격 20
+    assert rows[0]["symbol"] == "LEAD" and rows[0]["last"] == 20 and "시세 없음" in rows[1]["why"]
+    assert "LEAD" in dc.long_context(folder)
+    res = dc.track_long(folder, quote)
+    x = res["picks"][0]
+    assert x["symbol"] == "LEAD" and x["1개월"] == pytest.approx((20 + 2.1) / 20 * 100 - 100) and x["1년"] > 0 and x["1년_x"] > 0
+    assert res["summary"]["n"] == 1 and tuple(res["summary"]["beat_1년"]) == (100.0, 1)
+    assert dc.due_long(datetime(2026, 11, 30, 12, 40, tzinfo=ET), "") == "2026-11-30"
+    assert dc.due_long(datetime(2026, 11, 30, 12, 40, tzinfo=ET), "2026-11-30") == ""
+    cfg = dataclasses.replace(Settings(), data_dir=str(tmp_path))
+    page = web.render_ai(cfg, "t")
+    assert "장기 추천 (미래 대장주 후보)" in page and "LEAD" in page and "접을 때" in page

@@ -106,15 +106,16 @@ def check(p: Pick, quote_fn=chart) -> tuple[bool, str, float | None]:
 
 
 # ── Claude 호출 ────────────────────────────────────────────
-def ask_claude(model: str, context: str, client=None) -> tuple[Picks, dict]:
+def ask_claude(model: str, context: str, client=None, system: str = SYSTEM, fmt=None, max_uses: int = 8):
     import anthropic
     client = client or anthropic.Anthropic(timeout=300.0, max_retries=1)
     messages = [{"role": "user", "content": context}]
-    tools = [{"type": "web_search_20260209", "name": "web_search", "max_uses": 8}]
+    tools = [{"type": "web_search_20260209", "name": "web_search", "max_uses": max_uses}]
+    fmt = fmt or Picks
     usage = {"in": 0, "out": 0, "search": 0}
     for _ in range(4):                                    # 서버 검색 루프가 길면 pause_turn → 이어서 다시 요청
-        resp = client.messages.parse(model=model, max_tokens=16000, system=SYSTEM, tools=tools,
-                                     messages=messages, output_format=Picks)
+        resp = client.messages.parse(model=model, max_tokens=16000, system=system, tools=tools,
+                                     messages=messages, output_format=fmt)
         u = resp.usage
         usage["in"] += u.input_tokens or 0; usage["out"] += u.output_tokens or 0
         stu = getattr(u, "server_tool_use", None)
@@ -337,6 +338,138 @@ def due(now_et: datetime, last_run: str) -> str:
     return ""
 
 
+# ── 장기 추천: 1~5년 뒤 대장주가 될 만한 종목 (하루 한 번, 추천만, 1·3·6·12개월 성적 기록) ──
+LONG_AT_ET = (12, 30)
+LONG_HORIZONS = {"1개월": 21, "3개월": 63, "6개월": 126, "1년": 252}
+
+LONG_SYSTEM = """\
+당신은 1~5년 뒤 자기 분야의 대장주가 될 만한 미국 상장 기업을 찾는 장기 투자 리서치 담당입니다.
+웹 검색으로 최근 실적·공시·계약·기술 발전을 확인하고, 아래 조건으로 후보를 0~3개 고르세요.
+
+찾는 방향:
+- 지금은 시가총액이 작거나 중간(대략 5천억 원~30조 원)이지만, 커지는 시장에서 앞서가는 기업
+  (예: 뇌-컴퓨터 인터페이스, AI 인프라·전력·냉각, 우주 발사·위성, 양자컴퓨팅, 소형원전, 로봇·자율주행, 바이오 플랫폼, 사이버보안)
+- 비상장 선두 기업(뉴럴링크·앤트로픽·오픈AI·스페이스X 등)이 커질 때 같이 커질 상장 기업
+- 매출이 실제로 빠르게 늘고 있거나(근거 수치), 기술·계약·규제 승인 같은 확인 가능한 우위가 있을 것
+- 이미 거대한 기업(엔비디아·애플·마이크로소프트 등), 레버리지 ETF, 장외(OTC), 주가 2달러 미만은 제외
+
+규칙:
+- 미국 거래소 상장 티커만. 이미 추천한 종목(목록 제공)은 새 근거가 크지 않으면 다시 고르지 말 것
+- 왜 '대장주'가 될 수 있는지(경쟁 우위), 앞으로의 계기, 가장 큰 위험, 어떤 일이 생기면 생각을 접을지 적을 것
+- 분할로 모아갈 가격대(buy_zone_low~buy_zone_high, 달러)를 지금 가격 근처로 현실적으로
+- 확실한 후보가 없으면 빈 목록. 모든 설명은 한국어"""
+
+
+class LongPick(BaseModel):
+    symbol: str = Field(description="미국 상장 티커")
+    name: str = Field(description="회사 이름")
+    theme: str = Field(description="분야 (한국어 짧게)")
+    thesis: str = Field(description="왜 앞으로 대장주가 될 수 있나, 한국어 2~3문장, 근거 수치·뉴스 포함")
+    moat: str = Field(description="경쟁 우위 한 문장")
+    catalysts: str = Field(description="앞으로 1~2년 계기 한 문장")
+    risks: str = Field(description="가장 큰 위험 한 문장")
+    invalidation: str = Field(description="이런 일이 생기면 생각을 접음 한 문장")
+    buy_zone_low: float = Field(description="모아갈 가격대 아래 (달러)")
+    buy_zone_high: float = Field(description="모아갈 가격대 위 (달러)")
+    horizon_years: float = Field(description="보는 기간(년) 1~5")
+    confidence: float = Field(description="확신도 0~1")
+
+
+class LongPicks(BaseModel):
+    note: str = Field(description="오늘 장기 관점 한 줄 (한국어)")
+    picks: list[LongPick] = Field(description="후보 0~3개")
+
+
+def long_context(folder: str) -> str:
+    prev = []
+    try:
+        with open(os.path.join(folder, "long_picks.jsonl"), encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    prev += [p["symbol"] for p in json.loads(ln).get("picks") or []]
+                except ValueError:
+                    continue
+    except FileNotFoundError:
+        pass
+    seen = ", ".join(dict.fromkeys(prev[-40:])) or "없음"
+    return f"오늘(미국 동부) {market_hours.now_et():%Y-%m-%d}. 이미 추천한 종목: {seen}.\n웹 검색으로 확인하고 조건에 맞는 장기 후보를 골라 주세요."
+
+
+def add_long(folder: str, picks: LongPicks, usage: dict, now: datetime, quote_fn=chart) -> list[dict]:
+    out = []
+    for p in picks.picks[:3]:
+        sym = p.symbol.upper().strip()
+        d = quote_fn(sym, "1mo", "1d")
+        last = d["bars"][-1][4] if d and d["bars"] else None
+        why = "" if last else "시세 없음 (미국 상장 아님?)"
+        if last and last < 2:
+            why = f"주가 ${last:.2f} < $2"
+        out.append({**p.model_dump(), "symbol": sym, "last": last, "why": why})
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "long_picks.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps({"ts": now.isoformat(), "note": picks.note, "usage": usage, "picks": out}, ensure_ascii=False) + "\n")
+    return out
+
+
+def track_long(folder: str, quote_fn=chart) -> dict:
+    """장기 추천 채점: 추천 때 가격 기준 1·3·6·12개월 수익과 나스닥(QQQ) 대비, 지금까지, 최고·최저."""
+    rows = []
+    try:
+        with open(os.path.join(folder, "long_picks.jsonl"), encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                rows += [{**p, "ts": r["ts"]} for p in r.get("picks") or [] if p.get("last")]
+    except FileNotFoundError:
+        pass
+    cache: dict = {}
+    def daily(sym):
+        if sym not in cache:
+            d = quote_fn(sym, "5y", "1d"); cache[sym] = d["bars"] if d else []
+        return cache[sym]
+    qqq = daily("QQQ"); out = []; seen = set()
+    for p in rows:
+        if p["symbol"] in seen:                       # 같은 종목은 처음 추천한 때 기준으로만 채점
+            continue
+        seen.add(p["symbol"])
+        t0 = datetime.fromisoformat(p["ts"]).timestamp(); ref = p["last"]
+        after = [b for b in daily(p["symbol"]) if b[0] > t0]; qa = [b for b in qqq if b[0] > t0]
+        q0 = next((b[4] for b in reversed(qqq) if b[0] <= t0), None)
+        x = {k: p.get(k) for k in ("ts", "symbol", "name", "theme", "thesis", "moat", "catalysts", "risks", "invalidation",
+                                     "buy_zone_low", "buy_zone_high", "horizon_years", "confidence", "last")}
+        x["days"] = len(after)
+        if after:
+            x["now"] = round((after[-1][4] / ref - 1) * 100, 2)
+            x["max"] = round((max(b[2] for b in after) / ref - 1) * 100, 2)
+            x["min"] = round((min(b[3] for b in after) / ref - 1) * 100, 2)
+            if q0 and qa:
+                x["now_x"] = round(x["now"] - (qa[-1][4] / q0 - 1) * 100, 2)
+            for lab, n in LONG_HORIZONS.items():
+                if len(after) >= n:
+                    x[lab] = round((after[n - 1][4] / ref - 1) * 100, 2)
+                    if q0 and len(qa) >= n:
+                        x[lab + "_x"] = round(x[lab] - (qa[n - 1][4] / q0 - 1) * 100, 2)
+        out.append(x)
+    def rate(key):
+        v = [x[key] for x in out if key in x]
+        return (sum(a > 0 for a in v) / len(v) * 100, len(v)) if v else (None, 0)
+    summ = {"n": len(out), "beat_now": rate("now_x"), **{f"beat_{k}": rate(k + "_x") for k in LONG_HORIZONS}}
+    res = {"summary": summ, "picks": out[::-1]}
+    with open(os.path.join(folder, "long_track.json"), "w", encoding="utf-8") as f:
+        json.dump(res, f, ensure_ascii=False)
+    return res
+
+
+def due_long(now_et: datetime, last: str) -> str:
+    if not market_hours.trading_day(now_et.date()):
+        return ""
+    t = now_et.replace(hour=LONG_AT_ET[0], minute=LONG_AT_ET[1], second=0, microsecond=0)
+    key = f"{t:%Y-%m-%d}"
+    return key if t <= now_et < t + timedelta(minutes=50) and key > last else ""
+
+
 LIVE_FRAC, LIVE_MAX_POS = 0.25, 4
 _live = {}
 
@@ -378,7 +511,21 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                 except Exception as e:
                     log.warning("AI 발굴 실패: %s", e)
                     book.log("picks.jsonl", {"ts": now.isoformat(), "error": f"{type(e).__name__}: {e}"[:200], "picks": []})
+            lk = due_long(now, book.s.get("last_long", ""))
+            if lk and os.environ.get("ANTHROPIC_API_KEY"):
+                book.s["last_long"] = lk; book.save()
+                try:
+                    lp, usage = ask_claude(cfg.model, long_context(book.dir), system=LONG_SYSTEM, fmt=LongPicks, max_uses=10)
+                    rows = add_long(book.dir, lp, usage, now)
+                    book.s["cost_usd"] = round(book.s.get("cost_usd", 0) + usage.get("usd", 0), 4); book.save()
+                    log.info("장기 추천 %s: %d개, 비용 약 $%.3f", lk, len(rows), usage.get("usd", 0))
+                except Exception as e:
+                    log.warning("장기 추천 실패: %s", e)
             if time.time() - book.s.get("tracked", 0) > 3600:   # 추천 성적표는 한 시간마다 다시 채점
+                try:
+                    track_long(book.dir)
+                except Exception as e:
+                    log.info("장기 추천 채점 실패: %s", e)
                 try:
                     track(book.dir)
                 except Exception as e:

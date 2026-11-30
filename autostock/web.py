@@ -673,6 +673,28 @@ def render_ai(cfg, token: str, now: datetime | None = None) -> str:
                     f"<td class='r {cls(x.get('now'))}'>{x.get('now', 0):+.1f}%</td>{cells}</tr>")
     out.append("<h2>추천별 결과</h2><section class=card><table><tr><th>날짜</th><th>종목</th><th class=r>지금까지</th><th class=r>5일</th><th class=r>20일</th></tr>"
                + ("".join(rows) or "<tr><td colspan=5 class=note>아직 없음</td></tr>") + "</table></section>")
+    lt = None
+    try:
+        with open(os.path.join(folder, "long_track.json"), encoding="utf-8") as f:
+            lt = json.load(f)
+    except (FileNotFoundError, ValueError):
+        pass
+    if lt and lt["picks"]:
+        ls = lt["summary"]
+        items = []
+        for x in lt["picks"][:20]:
+            hz = " · ".join(f"{k} <b class={cls(x[k])}>{x[k]:+.0f}%</b>" for k in discover.LONG_HORIZONS if k in x)
+            items.append(f"<div class=row><div class=t>{e(x['ts'][2:10])}</div><div class=a><b>{e(x['symbol'])}</b> {e(x.get('name') or '')} · {e(x.get('theme') or '')}"
+                         f" · 확신 {(x.get('confidence') or 0):.0%}"
+                         + (f" · 지금까지 <b class={cls(x.get('now'))}>{x['now']:+.1f}%</b>" if "now" in x else " · 채점 대기")
+                         + (f" (나스닥 대비 {x['now_x']:+.1f}%p)" if "now_x" in x else "") + (f"<div>{hz}</div>" if hz else "")
+                         + f"<div style='font-size:12.5px'>{e(x.get('thesis') or '')}</div>"
+                         f"<div class=mutt style='font-size:12px'>우위: {e(x.get('moat') or '')} · 계기: {e(x.get('catalysts') or '')}<br>"
+                         f"위험: {e(x.get('risks') or '')} · 접을 때: {e(x.get('invalidation') or '')}<br>"
+                         f"모아갈 가격 ${x.get('buy_zone_low') or 0:.2f}~${x.get('buy_zone_high') or 0:.2f} (추천 때 ${x['last']:.2f}) · {x.get('horizon_years') or 0:g}년</div></div></div>")
+        head = " · ".join(f"{k} {pct(ls.get('beat_' + k))}" for k in discover.LONG_HORIZONS)
+        out.insert(2, f"<h2>장기 추천 (미래 대장주 후보)</h2><section class='card feed'><div class=sub>나스닥보다 더 오른 비율 — 지금까지 {pct(ls.get('beat_now'))} · {head}</div>"
+                      + "".join(items) + "<div class=note>하루 한 번(미국 동부 12:30) 1~5년 관점 후보 0~3개. 처음 추천한 날 가격 기준으로 1·3·6·12개월 성적을 기록합니다.</div></section>")
     picks = []
     for r in book.last_picks(3):
         if r.get("error"):
