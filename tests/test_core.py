@@ -2010,3 +2010,24 @@ def test_trade_day_groups_all_sessions_of_one_us_day():
     assert d("2026-11-30T18:30:00-05:00") == "2026-11-30"          # 애프터마켓
     assert d("2026-11-29T21:00:00-05:00") == "2026-11-30"          # 주간거래 (한국 11/30 오전 11시) → 그 다음 미국 거래일
     assert d("2026-11-30T11:00:00+09:00") == "2026-11-30"          # 한국 시각으로 적힌 주간거래 기록도 같음
+
+
+def test_live_chart_other_timeframes_use_tf_bars_and_tf_forecast(tmp_path, monkeypatch):
+    from autostock import webdata, board
+    cfg = dataclasses.replace(Settings(), data_dir=str(tmp_path), modes=("live",))
+    store = webdata.BarStore(str(tmp_path / "b.json"))
+    t0 = int(datetime(2026, 11, 27, 9, 30, tzinfo=ET).timestamp() * 1000)
+    yb = [[t0 + k * 300_000, 30, 30.5, 29.5, 30 + k * 0.01, 100] for k in range(300)]
+    monkeypatch.setattr(board, "bars", lambda sym, tf, ttl=20: yb)
+    asked = []
+    class Rec:
+        def view(self, sym, tf, since=0):
+            asked.append(tf); return {"label": "x", "pts": []}
+    monkeypatch.setattr(board, "REC", Rec())
+    monkeypatch.setattr(webdata, "market", lambda c: None)
+    ev = [{"kind": "buy", "symbol": "SOXL", "ts": datetime.fromtimestamp((t0 + 3_000_000) / 1000, ET).isoformat(), "price": 30.1, "qty": 3}]
+    d = webdata.chart(cfg, "live", "SOXL", 120, store, {"open": None}, {}, ev, tf="5m")
+    assert d["tf"] == "5m" and len(d["bars"]) == 300 and asked == ["5m"] and d["vwap"] is None
+    assert len(d["marks"]) == 1 and d["marks"][0]["k"] == "buy"                      # 18시간보다 오래된 매매도 긴 단위에서는 보임
+    d1 = webdata.chart(cfg, "live", "SOXL", 120, store, {"open": None}, {}, ev)
+    assert d1["tf"] == "1m"

@@ -344,6 +344,7 @@ def render(cfg, mode: str, token: str, now: datetime | None = None) -> str:
                + "".join(f"<button data-sym='{e(s_)}'{' class=on' if s_ == held_sym else ''}>{e(s_)}</button>" for s_ in cfg.symbols)
                + "<span class=sp></span>"
                + "".join(f"<button data-span='{v}'>{t}</button>" for v, t in ((60, "1h"), (120, "2h"), (240, "4h"), (0, "전체")))
+               + "</div><div class=seg>" + "".join(f"<button data-ctf='{k}'{' class=on' if k == '1m' else ''}>{v}</button>" for k, v in board.TFLABEL.items())
                + "<button data-czoom=out class=zb>－</button><button data-czoom=in class=zb>＋</button></div>"
                f"<canvas id=chart data-mode='{e(mode)}' data-sym='{e(held_sym)}'></canvas>"
                "<div class=legend><span><i class='lg-up'></i>매수</span><span><i class='lg-dn'></i>매도</span>"
@@ -1034,7 +1035,8 @@ def make_handler(token: str):
                     span = int(q.get("span", ["120"])[0])
                 except ValueError:
                     span = 120
-                data = webdata.chart(cfg, mode, q.get("sym", [cfg.bull])[0], span, STORE, state, live, events)
+                data = webdata.chart(cfg, mode, q.get("sym", [cfg.bull])[0], span, STORE, state, live, events,
+                                     q.get("tf", ["1m"])[0])
                 body = json.dumps(_tag(data)).encode()
                 ctype = "application/json"
             else:

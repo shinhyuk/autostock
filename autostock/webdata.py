@@ -295,7 +295,7 @@ def _levels_from_bars(cfg, store: BarStore, sess, now) -> dict:
     return out
 
 
-def chart(cfg, mode: str, sym: str, span: int, store: BarStore, state, live, events) -> dict:
+def chart(cfg, mode: str, sym: str, span: int, store: BarStore, state, live, events, tf: str = "1m") -> dict:
     """차트 데이터: 1분봉(OHLCV), 세션 VWAP, 매매 지점, 보유 중이면 진입·손절·익절·추적선, 개장 범위."""
     if sym not in cfg.symbols:
         return {"error": "알 수 없는 종목"}
@@ -381,8 +381,30 @@ def chart(cfg, mode: str, sym: str, span: int, store: BarStore, state, live, eve
             note = "시간외 박스 없음 — 위·아래 경계에 2번씩 닿는 옆걸음 구간이 생기면 그립니다" + (
                 f" (최근 박스는 {'위' if brk['dir'] == 'up' else '아래'}로 뚫림)" if brk else "")
     from . import board
+    if tf != "1m" and tf in board.TF:                 # 5분·15분·1시간·일봉: 야후 봉 + 증권사 최근 1분봉을 묶어 이어 붙임, 그 단위 예측
+        try:
+            tb, _ = board.merge_recent(board.bars(sym, tf), allb, tf)
+        except Exception as e:
+            return {"error": f"{type(e).__name__}: {e}"[:160], "bars": []}
+        keep = {"1d": 400, "1h": 600}.get(tf, 800)
+        tb = tb[-keep:]
+        fc = board.REC.view(sym, tf, tb[0][0]) if tb and board.REC else None
+        t0 = tb[0][0] if tb else 0
+        tmarks = []
+        if tb:                                         # 1분 차트용으로 18시간만 모은 매매 표시를 긴 단위에서는 전체 기록에서 다시 모음
+            for x in events:
+                if x.get("kind") in ("buy", "sell") and x.get("symbol") == sym:
+                    try:
+                        t = int(datetime.fromisoformat(x["ts"]).timestamp() * 1000)
+                    except (ValueError, KeyError):
+                        continue
+                    if t >= t0:
+                        tmarks.append({"t": t, "k": x["kind"], "p": float(x.get("price", 0)), "q": x.get("qty"),
+                                       "pnl": x.get("pnl_usd"), "why": str(x.get("reason", ""))[:80]})
+        return {"sym": sym, "tf": tf, "bars": tb, "vwap": None, "marks": tmarks, "lines": [ln for ln in lines if ln["k"] in ("entry", "stop", "take", "trail")],
+                "range": None, "range_t": None, "bands": [], "last": tb[-1][4] if tb else None, "fx": cfg.usdkrw, "note": None, "fc": fc}
     fc = board.REC.view(sym, "1m", bars[0][0]) if bars and board.REC else None
-    return {"sym": sym, "bars": bars, "vwap": [vwap.get(b[0]) for b in bars], "marks": marks, "lines": lines,
+    return {"sym": sym, "tf": "1m", "bars": bars, "vwap": [vwap.get(b[0]) for b in bars], "marks": marks, "lines": lines,
             "range": rng, "range_t": rng_t, "bands": bands, "last": bars[-1][4] if bars else None, "fx": cfg.usdkrw, "note": note,
             "fc": fc}
 
