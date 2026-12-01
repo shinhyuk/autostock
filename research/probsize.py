@@ -33,7 +33,7 @@ def build(folder, tf, step):
         days.append(day)
     return days
 
-def signals(days, step):
+def signals(days, step, flip=False):
     """실계좌 규칙대로 진입 신호와 그때의 특징, 이후 보유 종목 가격 경로를 만든다 (한 번에 한 포지션, 기본 청산)."""
     out, widths = [], []
     for day in days:
@@ -77,6 +77,8 @@ def signals(days, step):
                     elif hi_ >= hh - .2 * w and c < o and c > mid:
                         sig = dict(kind="box", sd=-1, stpL=hh + .1 * w, tgL=hh - .8 * w, hold=999)
             if sig is None: i += 1; continue
+            if flip:                                    # 반대로: 반대 종목을 사고, 원래 목표가가 손절, 원래 손절가가 목표
+                sig = {**sig, "sd": -sig["sd"], "stpL": sig["tgL"], "tgL": sig["stpL"]}
             j = i + 1; H = L if sig["sd"] > 0 else S
             ent = H[j][0]; refL = L[j][0]
             sp = min(max(abs(sig["stpL"] / refL - 1), .003), .06); tp = abs(sig["tgL"] / refL - 1)
