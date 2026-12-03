@@ -587,7 +587,7 @@ class Engine:
             elif since > c.orb_window_min:
                 self.orb_status = "오늘 돌파 진입 마감" + (" · 박스권 종료(범위 이탈)" if c.box and o["broke"] else "")
             elif n_orb >= c.orb_max_trades:
-                self.orb_status = f"오늘 돌파 {c.orb_max_trades}회 모두 사용"
+                self.orb_status = "돌파 매매 꺼짐 (개장 쏠림 되돌림만)" if c.orb_max_trades == 0 else f"오늘 돌파 {c.orb_max_trades}회 모두 사용"
                 if sg:
                     orb_sig(sg, f"돌파 횟수 소진: {c.orb_max_trades}회")
             else:

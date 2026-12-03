@@ -843,6 +843,9 @@ def _news_card(cfg) -> str:
 def _ext_toggle(cfg, mode: str, token: str) -> str:
     """장외(프리·애프터·주간거래) 매매 켜기/끄기. 켜면 정규장 밖에서는 시간외 고정 박스 규칙으로 매매."""
     e = html.escape
+    if getattr(cfg, "regular_only", False):
+        return ("<section class='card' style='margin:10px 0;padding:12px 16px'><b>정규장만 매매</b> "
+                "<span class=mut>장외 거래는 설정으로 꺼 둠 (REGULAR_ONLY)</span></section>")
     on = any(x in cfg.sessions for x in config.EXT_SESSIONS)
     nxt = "off" if on else "on"
     msg = ("정규장 밖에서도 실제 돈으로 매매합니다. 시간외에는 꾸준히 이긴 규칙이 없었고 호가 차이가 넓습니다. 켤까요?"

@@ -92,6 +92,7 @@ class Settings:
     orb_trail_pct: float = 3.0
     orb_peers: tuple[str, ...] = ("NVDA", "SOXX")   # 돌파 방향으로 같이 움직여야 하는 종목
     discover_live_krw: float = 0.0      # AI 발굴 실계좌 예산(원). 0=끔 (autostock/discover.py)
+    regular_only: bool = False          # True 면 정규장만 (페이지의 시간외 켜기를 무시)
     recent_size_n: int = 0              # 최근 n 번 거래 승률로 금액 조절 (<40% 25%, 40~55% 절반, 55%↑ 전액). 0=끔 (research/probsize.py)
     open_fade: bool = False             # 개장 쏠림 되돌림: 개장 N분에 시가 대비 큰 쏠림이면 반대로 (research/openrev.py)
     open_fade_min: int = 10
@@ -200,6 +201,8 @@ def write_override(data_dir: str, mode: str, key: str, value) -> None:
 
 def apply_overrides(s: "Settings") -> "Settings":
     """ext_trading=True 면 프리·애프터·주간거래도 매매(정규장 밖 전략이 없으면 시간외 고정 박스), False 면 정규장만."""
+    if s.regular_only:                                  # 설정으로 정규장 고정: 시간외 켜기 무시
+        return dataclasses.replace(s, sessions=("regular",))
     ext = read_overrides(s.data_dir).get(s.mode, {}).get("ext_trading")
     if ext is True:
         sess = tuple(dict.fromkeys(("regular",) + tuple(s.sessions) + EXT_SESSIONS))
@@ -228,6 +231,7 @@ def _build(mode: str, modes: tuple[str, ...]) -> Settings:
         orb_lead_min=_f("ORB_LEAD_MIN", 0.0),
         orb_lead_syms=tuple(x.strip().upper() for x in _s("ORB_LEAD_SYMS", "NVDA,AVGO,AMD").split(",") if x.strip()),
         recent_size_n=_i("RECENT_SIZE_N", 0),
+        regular_only=_s("REGULAR_ONLY", "false").lower() in ("true", "1", "yes"),
         discover_live_krw=_f("DISCOVER_LIVE_KRW", 0.0),
         open_fade=_s("OPEN_FADE", "false").lower() in ("true", "1", "yes"),
         open_fade_min=_i("OPEN_FADE_MIN", 10),

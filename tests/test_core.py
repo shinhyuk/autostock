@@ -2031,3 +2031,12 @@ def test_live_chart_other_timeframes_use_tf_bars_and_tf_forecast(tmp_path, monke
     assert len(d["marks"]) == 1 and d["marks"][0]["k"] == "buy"                      # 18시간보다 오래된 매매도 긴 단위에서는 보임
     d1 = webdata.chart(cfg, "live", "SOXL", 120, store, {"open": None}, {}, ev)
     assert d1["tf"] == "1m"
+
+
+def test_regular_only_ignores_ext_toggle(tmp_path):
+    from autostock import config as cf
+    s = dataclasses.replace(Settings(), data_dir=str(tmp_path), mode="live", sessions=("regular",), regular_only=True)
+    cf.write_override(str(tmp_path), "live", "ext_trading", True)
+    assert cf.apply_overrides(s).sessions == ("regular",)
+    s2 = dataclasses.replace(s, regular_only=False)
+    assert "pre" in cf.apply_overrides(s2).sessions
