@@ -69,7 +69,8 @@ LIVE__RECENT_SIZE_N=10
 # 돌파는 주도주(NVDA·AVGO·AMD) 시가 대비 평균이 돌파 방향으로 1% 이상일 때만 (research/constfilter.py)
 LIVE__ORB_LEAD_MIN=1
 # AI 발굴 실매수 (12/3 사용자 요청: 종목당 20~30만원, 5개 정도 사며 검증). 예산 100만 · 종목당 20만원 · 최대 5종목, 정규장만
-LIVE__DISCOVER_LIVE_KRW=1000000
+# 12/4 긴급: 한도를 넘는 중복 매수 의심 → 실계좌 AI 매수 즉시 중단 (원인 고친 뒤 다시 켬)
+LIVE__DISCOVER_LIVE_KRW=0
 LIVE__DISCOVER_LIVE_PER_KRW=200000
 LIVE__DISCOVER_LIVE_MAX=5
 # 12/4 사용자 요청: 최근 추천 중 1개를 다음 거래 시간에 바로 (사실상 시장가) 사보기. 값을 바꾸면 다시 1개 삼
