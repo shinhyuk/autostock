@@ -432,6 +432,38 @@ def seed_from_recent(folder: str, live: Book, now: datetime, quote_fn=chart, n: 
     return buy_now(fresh, live, now, n)
 
 
+def force_one(folder: str, live: Book, now: datetime, quote_fn=chart) -> list[str]:
+    """'아무거나 1개': 지금까지 추천 중 가장 최근 것부터, 시세가 있고 $2 이상이면 지금 가격으로 산다.
+    손절·목표가 지금 가격과 안 맞으면 지금 가격 기준 -10% / +15% 로 다시 잡는다."""
+    rows = []
+    try:
+        with open(os.path.join(folder, "picks.jsonl"), encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                rows += [{**p, "ts": r["ts"]} for p in r.get("picks") or []]
+    except FileNotFoundError:
+        return []
+    held = set(live.s["positions"]) | {o["symbol"] for o in live.s["orders"]}
+    for p in reversed(rows):
+        if p["symbol"] in held:
+            continue
+        d = quote_fn(p["symbol"], "5d", "5m")
+        if not d or not d["bars"] or d["bars"][-1][4] < 2:
+            continue
+        last = d["bars"][-1][4]
+        stop, tgt = p.get("stop") or 0, p.get("target") or 0
+        if not (stop < last < tgt):
+            stop, tgt = round(last * 0.90, 2), round(last * 1.15, 2)
+        got = buy_now([{**p, "last": last, "hard": "", "stop": stop, "target": tgt, "confidence": max(p.get("confidence", 0), 1.0)}],
+                      live, now, n=1, min_conf=0)
+        if got:
+            return got
+    return []
+
+
 def next_run_kst(now_et: datetime) -> datetime | None:
     """다음 단기 추천 회차 (한국시간)."""
     for k in range(0, 8):
@@ -685,9 +717,10 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                     book.s["news_polled"] = time.time(); book.save()
             tok = getattr(live_cfg_fn(), "discover_buy_now", "") if (live and live_cfg_fn) else ""
             if sess and live and tok and live.s.get("buy_now_done") != tok and len(live.s["positions"]) < live.max_pos:
-                got = seed_from_recent(book.dir, live, now, n=1, require_empty=False)   # 설정으로 요청한 '지금 1개 사기'
-                live.s["buy_now_done"] = tok; live.save()
+                got = (seed_from_recent(book.dir, live, now, n=1, require_empty=False)   # 설정으로 요청한 '지금 1개 사기'
+                       or force_one(book.dir, live, now))                               # 조건 맞는 게 없으면 아무거나 1개
                 if got:
+                    live.s["buy_now_done"] = tok; live.save()                          # 주문이 실제로 걸린 뒤에만 완료 처리
                     log.info("AI 발굴: 요청한 즉시 매수 %s", got[0])
                     live.step(now, lambda sym, rng="5d", interval="5m": chart(sym, rng, interval, prepost=True))
             if sess and live and not live.s["positions"] and not live.s["orders"]:

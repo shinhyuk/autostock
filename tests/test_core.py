@@ -2199,3 +2199,20 @@ def test_every_page_address_opens_new_screen_with_two_tabs(tmp_path, monkeypatch
     assert "속보 감시" in pk and "<h2>보유</h2>" not in pk
     src = open(web.__file__, encoding="utf-8").read()
     assert 'if u.path == "/":' in src and "render_ai(config.load(\"paper\"), token, view=" in src
+
+
+def test_force_one_buys_anything_recent_with_price(tmp_path):
+    from autostock import discover as dc
+    folder = tmp_path / "discover"; folder.mkdir()
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=ET)
+    P = lambda s_, c, last, stop, tgt: {"symbol": s_, "name": s_, "theme": "t", "thesis": "t", "confidence": c, "last": last,
+                                        "buy_below": last, "stop": stop, "target": tgt, "horizon_days": 10, "ok": False, "why": "x"}
+    (folder / "picks.jsonl").write_text(json.dumps({"ts": (now - timedelta(days=5)).isoformat(),
+                                                    "picks": [P("OK2", .3, 8, 7, 9), P("NEW", .2, 10, 11, 12), P("PENNY", .9, 1, .8, 1.5)]}) + "\n")
+    q = lambda sym, rng="5d", interval="5m", prepost=False: {"meta": {}, "bars": [(1, 1, 1, 1, {"NEW": 10.0, "OK2": 8.0, "PENNY": 1.2}.get(sym, 5), 1)]}
+    live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 5)
+    assert dc.seed_from_recent(str(folder), live, now, q, n=1, require_empty=False) == []   # 오래되고 확신 낮아 엄격한 기준엔 없음
+    assert dc.force_one(str(folder), live, now, q) == ["NEW"]                 # 최근 것부터, $2 미만(PENNY) 건너뜀
+    o = live.s["orders"][0]
+    assert (o["stop"], o["target"]) == (9.0, 11.5)                            # 손절이 지금가 위라 -10% / +15% 로 다시 잡음
+    assert dc.force_one(str(folder), live, now, q) == ["OK2"]                 # 이미 건 종목은 빼고 다음 것
