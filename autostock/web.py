@@ -298,7 +298,7 @@ def render(cfg, mode: str, token: str, now: datetime | None = None) -> str:
                f"<div class=ends><span>-{cfg.daily_max_loss_krw / 1e4:,.0f}만</span><span>+{cfg.daily_target_krw / 1e4:,.0f}만</span></div>"
                f"<div class=stats><div><div class=k>거래</div><div class=v>{len(tdone)}회</div></div>"
                f"<div><div class=k>승 / 패</div><div class=v>{sum(t['pnl'] > 0 for t in tdone)} / {sum(t['pnl'] <= 0 for t in tdone)}</div></div>"
-               f"<div><div class=k>{'봇 운용 자산' if mode != 'paper' else '현재 자산'}</div><div class=v>{equity * fx / 1e4:,.1f}만</div></div></div>"
+               f"<div><div class=k>{'계좌 총액' if acct_total else '현재 자산'}</div><div class=v>{(acct_total or equity * fx) / 1e4:,.1f}만</div></div></div>"
                + (f"<div class=note>누적 실현 <b class='{cls(led['realized_usd'])}'>{won(led['realized_usd'])}</b> · {led.get('trades', 0)}건"
                   f" · {_kst(led['start'], '%m-%d')}부터</div>" if led else "")
                + (f"<div class=note>지금 {sname} 세션만 보면 {won(s['realized_usd'])} (일일 목표·손실 한도는 세션마다 따로 셈)</div>"
@@ -936,7 +936,22 @@ def _account_card(cfg, mode: str) -> str:
              ("달러", f"${usd:,.0f}" if usd is not None else None),
              ("주식", f"{sm['stock_krw'] / 1e4:,.1f}만" if sm.get("stock_krw") is not None else None),
              ("평가손익", f"<span class={'up' if (pnl or 0) > 0 else 'dn' if (pnl or 0) < 0 else 'mut'}>{pnl:+,.0f}원</span>" if pnl is not None else None)]
-    return (f"<section class='card acct'><div class=k style='font-size:12px;color:var(--mut)'>총 평가금액</div>"
+    real = webdata._realized_cache.get(mode) or {}
+    pl_line = ""
+    if real.get("total_krw") is not None and not real.get("error"):
+        rk, uk = real["total_krw"], pnl or 0
+        tot = rk + uk
+        start = real.get("start", "")
+        since = f"{start[4:6]}/{start[6:8]}" if len(start) == 8 else ""
+        base = getattr(cfg, "start_krw", 0) or 0
+        vs = (f" · 입금 {base / 1e4:,.0f}만 대비 <b class={'up' if sm['total_krw'] >= base else 'dn'}>{sm['total_krw'] - base:+,.0f}원 "
+              f"({(sm['total_krw'] / base - 1) * 100:+.1f}%)</b>") if base else ""
+        pl_line = (f"<div class=k style='font-size:12px;color:var(--mut);margin-top:8px'>누적 손익 (증권사 계산, {since}부터 · 실현 + 지금 보유 평가)</div>"
+                   f"<div class='big {'up' if tot > 0 else 'dn' if tot < 0 else ''}'>{tot:+,.0f}원</div>"
+                   f"<div class=note>실현 {rk:+,.0f}원 · 보유 평가 {uk:+,.0f}원 · 총자산 대비 {tot / sm['total_krw'] * 100:+.2f}%{vs}</div>")
+    elif real.get("error"):
+        pl_line = f"<div class=note>누적 손익을 불러오지 못했습니다: {e(real['error'])}</div>"
+    return (f"<section class='card acct'>{pl_line}<div class=k style='font-size:12px;color:var(--mut);margin-top:8px'>총 평가금액 (증권사 API)</div>"
             f"<div class=big>{sm['total_krw']:,.0f}원</div>"
             f"<div class=chips>{''.join(f'<span class=chip>{k} <b>{v}</b></span>' for k, v in chips if v)}</div>"
             f"<div class=note>봇 운용금 {cfg.capital_krw / 1e4:,.0f}만원 · 달러 ≈ {usd * rate / 1e4:,.0f}만원 · "

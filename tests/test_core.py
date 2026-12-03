@@ -1231,7 +1231,12 @@ def test_account_total_assets_card(kis, tmp_path):
     webdata._acct_cache["live"] = {"source": "x", "holdings": [], "cash": 2105.59, "summary": sm, "at": 0}
     page = web.render(cfg, "live", "t")
     assert "총 평가금액" in page and "13,004,361원" in page and "달러 <b>$2,106</b>" in page
-    assert "봇 운용금 200만원" in page and "봇 운용 자산" in page
+    assert "봇 운용금 200만원" in page and "계좌 총액" in page and "1,300.4만" in page
+    webdata._realized_cache["live"] = {"rows": [], "total_krw": -120_000.0, "start": "20260905", "at": 0}
+    cfg2 = dataclasses.replace(cfg, start_krw=12_000_000)
+    page = web.render(cfg2, "live", "t")
+    assert "누적 손익 (증권사 계산, 09/05부터" in page and "-120,000원" in page and "입금 1,200만 대비" in page and "+1,004,361원" in page
+    webdata._realized_cache.clear()
     webdata._acct_cache["live"] = {"source": "x", "holdings": [], "summary": {"error": "KISError: x"}, "at": 0}
     assert "계좌 자산을 불러오지 못했습니다" in web.render(cfg, "live", "t")
     webdata._acct_cache.clear()
