@@ -269,6 +269,7 @@ class Book:
                         qty, entry = got if got else (0, entry)
                         if not qty:
                             o["fails"] = o.get("fails", 0) + 1
+                            o["err"] = getattr(self.trader, "last_error", "") or "주문 실패"
                             if o["fails"] >= 3:               # 세 번 안 되면 그 추천은 포기
                                 self.s["orders"].remove(o)
                                 self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "give_up", "symbol": sym})
@@ -330,20 +331,27 @@ def kis_trader(broker, quote_fn=chart):
     from .brokers import kis
 
     def trade(side: str, sym: str, qty: int, ref: float):
+        trade.last_error = ""
         if qty < 1:
+            trade.last_error = "수량 0 (예산·주가 확인)"
             return None
         if sym not in kis.EXCD_QUOTE:
             code = exch_code(sym, quote_fn)
             if not code:
                 log.warning("AI 발굴 실매매: %s 거래소를 몰라 주문 안 함", sym)
+                trade.last_error = "거래소를 몰라 주문 안 함"
                 return None
             kis.EXCD_QUOTE[sym] = code
         try:
             f = broker.buy(sym, qty, ref) if side == "buy" else broker.sell(sym, qty, ref)
         except Exception as e:
             log.warning("AI 발굴 실매매 %s %s 실패: %s", side, sym, e)
+            trade.last_error = f"{type(e).__name__}: {e}"[:120]
             return None
+        if not f:
+            trade.last_error = "미체결로 취소됨 (지정가에 안 닿음)"
         return (f.qty, f.price) if f else None
+    trade.last_error = ""
     return trade
 
 
@@ -375,6 +383,59 @@ def buy_now(rows: list[dict], live: Book, now: datetime, n: int = BUY_PER_RUN, m
         picked.append(sym)
     live.save()
     return picked
+
+
+HARD_WHY = (("시세 없음", "nodata"), ("< $2", "price"), ("거래대금", "liquidity"))
+
+
+def seed_from_recent(folder: str, live: Book, now: datetime, quote_fn=chart, n: int = BUY_PER_RUN, max_age_h: float = 36) -> list[str]:
+    """실계좌 장부에 보유도 주문도 없으면, 최근 추천(36시간 안) 중 확신도 높은 것을 '지금 가격'으로 바로 사도록 건다.
+    추천 뒤 가격이 움직였으므로 지금 가격으로 다시 확인한다 (손절 < 지금 < 목표 일 때만)."""
+    if live.s["positions"] or live.s["orders"]:
+        return []
+    rows = []
+    try:
+        with open(os.path.join(folder, "picks.jsonl"), encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                if r.get("error") or (now - datetime.fromisoformat(r["ts"])).total_seconds() > max_age_h * 3600:
+                    continue
+                rows += [{**p, "ts": r["ts"]} for p in r.get("picks") or []]
+    except FileNotFoundError:
+        return []
+    best: dict[str, dict] = {}
+    for p in rows:                                    # 같은 종목은 가장 최근 추천만
+        best[p["symbol"]] = p
+    fresh = []
+    for p in sorted(best.values(), key=lambda x: -x.get("confidence", 0)):
+        if len(fresh) >= n * 2:
+            break
+        hard = p.get("hard")
+        if hard is None:                              # 예전 기록: 사유 글로 판단
+            hard = next((k for w, k in HARD_WHY if w in (p.get("why") or "")), "")
+        if hard or p.get("confidence", 0) < MIN_CONF:
+            continue
+        d = quote_fn(p["symbol"], "5d", "5m")
+        if not d or not d["bars"]:
+            continue
+        fresh.append({**p, "last": d["bars"][-1][4], "hard": ""})
+    return buy_now(fresh, live, now, n)
+
+
+def next_run_kst(now_et: datetime) -> datetime | None:
+    """다음 단기 추천 회차 (한국시간)."""
+    for k in range(0, 8):
+        d = (now_et + timedelta(days=k)).date()
+        if not market_hours.trading_day(d):
+            continue
+        for h, m in RUN_AT_ET:
+            t = datetime.combine(d, datetime.min.time(), market_hours.ET).replace(hour=h, minute=m)
+            if t > now_et:
+                return t.astimezone(market_hours.KST)
+    return None
 
 
 def tradable(now_et: datetime) -> str:
@@ -607,6 +668,10 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                     log.info("추천 채점 실패: %s", e)
                 book.s["tracked"] = time.time(); book.save()
             sess = tradable(now)
+            if sess and live and not live.s["positions"] and not live.s["orders"]:
+                got = seed_from_recent(book.dir, live, now)   # 아무것도 없으면 최근 추천 중 좋은 것을 지금 가격으로 바로
+                if got:
+                    log.info("AI 발굴 실매수: 최근 추천에서 바로 주문 %s", ", ".join(got))
             if sess == "regular":
                 book.step(now)                                # 가상 장부는 정규장에서만
             if sess and live:                                 # 실계좌: 프리·정규·애프터에서 사고팔기 (시간외 시세 포함)

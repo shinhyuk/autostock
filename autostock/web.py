@@ -741,8 +741,9 @@ def render_ai(cfg, token: str, now: datetime | None = None) -> str:
 
     # 주문 중
     if st["orders"]:
-        items = "".join(f"<div class=it><div class=l><b>{e(o['symbol'])}</b> <span class=s>{e(o.get('theme', ''))}</span></div>"
-                        f"<div class=r><span class='bd wait'>${o['buy_below']:.2f} 이하 매수 주문</span></div></div>" for o in st["orders"])
+        items = "".join(f"<div class=it><div class=l><b>{e(o['symbol'])}</b> <span class=s>{e(o.get('theme', ''))}</span>"
+                        + (f"<div class=s style='color:var(--warn)'>실패 {o.get('fails', 0)}번 · {e(o['err'])}</div>" if o.get("err") else "")
+                        + f"</div><div class=r><span class='bd wait'>${o['buy_below']:.2f} 이하 매수 주문</span></div></div>" for o in st["orders"])
         out.append(f"<h2>주문 중</h2><section class='card lst'>{items}</section>")
 
     # 판 것
@@ -816,7 +817,8 @@ def render_ai(cfg, token: str, now: datetime | None = None) -> str:
     out.append(f"<div class=note style='text-align:center;margin-top:20px'>Claude 사용료 이번 달 약 ${usd:.2f} ({usd * fx:,.0f}원) · {n}회</div>")
     return ("<!doctype html><html lang=ko><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
             "<meta http-equiv=refresh content=120><meta name=referrer content=no-referrer><title>AI 투자</title>"
-            f"<style>{CSS}{AI_CSS}</style><main><header><h1>AI 투자</h1><span class=pill>{now:%m/%d %H:%M}</span></header>"
+            f"<style>{CSS}{AI_CSS}</style><main><header><h1>AI 투자</h1><span class=pill>{now:%m/%d %H:%M}"
+            + (f" · 다음 추천 {nxt:%H:%M}" if (nxt := discover.next_run_kst(now.astimezone(ET))) else "") + "</span></header>"
             + "".join(out) + "</main>")
 
 

@@ -2095,3 +2095,37 @@ def test_engine_off_idles_unless_holding(tmp_path):
     (tmp_path / "state_live.json").write_text(json.dumps({"open": {"symbol": "SOXL", "qty": 3}}))
     assert engine_off_plan(cfg) == "exit_only"                                        # 들고 있으면 청산만 관리
     assert engine_off_plan(dataclasses.replace(cfg, engine_off=False)) == ""
+
+
+def test_seed_from_recent_buys_best_recent_picks_at_current_price(tmp_path):
+    import os
+    from autostock import discover as dc
+    folder = tmp_path / "discover"; folder.mkdir()
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=ET)
+    P = lambda s, c, last, why="": {"symbol": s, "name": s, "theme": "t", "thesis": "t", "confidence": c, "last": last,
+                                     "buy_below": last * .95, "stop": 4.0, "target": 9.0, "horizon_days": 10, "ok": not why, "why": why}
+    old = {"ts": (now - timedelta(hours=50)).isoformat(), "picks": [P("OLD", .9, 5)]}                # 36시간 지남 → 제외
+    rec = {"ts": (now - timedelta(hours=10)).isoformat(), "picks": [P("AAA", .8, 5), P("BBB", .7, 6), P("CCC", .6, 7),
+                                                                   P("LOW", .4, 5), P("TINY", .9, 1.5, "주가 $1.50 < $2")]}
+    (folder / "picks.jsonl").write_text("\n".join(json.dumps(r) for r in (old, rec)) + "\n")
+    q = lambda sym, rng="5d", interval="5m": {"meta": {}, "bars": [(1, 1, 1, 1, {"AAA": 5.5, "BBB": 9.5, "CCC": 7.1}.get(sym, 5), 1)]}
+    live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 5)
+    got = dc.seed_from_recent(str(folder), live, now, q)
+    assert got == ["AAA", "CCC"]                                  # BBB 는 지금 가격(9.5)이 목표(9) 위라 안 삼, 확신 낮음·$2 미만·오래된 것 제외
+    assert live.s["orders"][0]["buy_below"] == round(5.5 * 1.01, 4)
+    assert dc.seed_from_recent(str(folder), live, now, q) == []    # 이미 주문이 있으면 다시 안 걺
+    nxt = dc.next_run_kst(datetime(2026, 12, 4, 17, 0, tzinfo=ET))   # 금요일 오후 → 다음 회차는 월요일 07:30 ET
+    assert nxt.strftime("%m-%d %H:%M") == "12-07 21:30"
+
+
+def test_trader_failure_reason_shown_on_order(tmp_path):
+    from autostock import discover as dc
+    def trader(side, sym, qty, ref):
+        trader.last_error = "APBK0918 주문 거절"; return None
+    trader.last_error = ""
+    live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 5, trader)
+    live.s["orders"].append({"symbol": "AAA", "buy_below": 5.05, "stop": 4, "target": 9, "horizon_days": 10, "ts": "x",
+                             "expires": "2099-01-01T00:00:00+00:00", "thesis": "t", "theme": "t", "confidence": .8})
+    q = lambda sym, rng="5d", interval="5m": {"meta": {}, "bars": [(1, 5, 5.01, 4.99, 5, 1)]}
+    live.step(datetime(2026, 12, 4, 10, 0, tzinfo=ET), q)
+    assert live.s["orders"][0]["err"] == "APBK0918 주문 거절" and live.s["orders"][0]["fails"] == 1
