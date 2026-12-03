@@ -31,7 +31,33 @@ POS_FRAC = 0.10                  # 종목당 자산의 10%
 ORDER_DAYS = 3                   # 매수 대기 주문 유효 기간(거래일 근사: 달력 4일)
 RUN_AT_ET = ((7, 30), (10, 30), (13, 30), (16, 30))   # 프리마켓 · 정규장 2번 · 애프터마켓 (한국 겨울 21:30 · 00:30 · 03:30 · 06:30)
 BUY_PER_RUN, MIN_CONF = 2, 0.55                          # 회차마다 확신도 높은 순으로 최대 2개를 바로 삼
-PRICE = {"in": 4.0, "out": 20.0, "search": 10.0 / 1000}   # 기록용 비용 어림 (달러: 입력·출력 100만 토큰당, 검색 1회당)
+MODEL_PRICE = {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2.0, 10.0), "claude-opus-5-5": (4.0, 20.0),
+               "claude-fable-5-2": (8.0, 40.0)}               # 달러, 입력·출력 100만 토큰당 (Haiku 5.5 는 10만 토큰 이하 요청 기준)
+SEARCH_USD = 10.0 / 1000                                      # 웹 검색 1회
+
+
+def usage_usd(u: dict, model: str = "") -> float:
+    pin, pout = MODEL_PRICE.get(u.get("model") or model, MODEL_PRICE["claude-opus-5-5"])
+    return round((u.get("in", 0) * pin + u.get("out", 0) * pout) / 1e6 + u.get("search", 0) * SEARCH_USD, 4)
+
+
+def month_cost(folder: str, model: str = "", month: str | None = None) -> tuple[float, int]:
+    """이번 달 Claude 사용료(달러, 토큰·검색 수로 다시 계산)와 호출 횟수."""
+    month = month or datetime.now().strftime("%Y-%m")
+    tot, n = 0.0, 0
+    for name in ("picks.jsonl", "long_picks.jsonl"):
+        try:
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                for ln in f:
+                    try:
+                        r = json.loads(ln)
+                    except ValueError:
+                        continue
+                    if str(r.get("ts", ""))[:7] == month and r.get("usage"):
+                        tot += usage_usd(r["usage"], model); n += 1
+        except FileNotFoundError:
+            pass
+    return tot, n
 
 SYSTEM = """\
 당신은 미국 주식에서 '아직 크게 알려지지 않았지만 앞으로 오를 만한' 종목을 찾는 리서치 담당입니다.
@@ -129,7 +155,8 @@ def ask_claude(model: str, context: str, client=None, system: str = SYSTEM, fmt=
             raise ValueError("Claude 가 답하지 않음 (refusal)")
         if resp.parsed_output is None:
             raise ValueError(f"추천 응답 없음 (stop_reason={resp.stop_reason})")
-        usage["usd"] = round(usage["in"] / 1e6 * PRICE["in"] + usage["out"] / 1e6 * PRICE["out"] + usage["search"] * PRICE["search"], 4)
+        usage["model"] = model
+        usage["usd"] = usage_usd(usage, model)
         return resp.parsed_output, usage
     raise ValueError("검색이 끝나지 않음 (pause_turn 반복)")
 

@@ -1897,7 +1897,7 @@ def test_discover_filters_picks_and_paper_trades(tmp_path):
         page = web.render_ai(cfg, "t")
     finally:
         dmod.chart = old
-    assert "AI 추천 성적표" in page and "GOOD" in page and "가상 포트폴리오" in page and "주의: " in page
+    assert "AI 투자" in page and "최근 추천" in page and "GOOD" in page and "TINY" in page and "$2 미만" in page
 
 
 def test_discover_schedule_skips_holidays():
@@ -1977,7 +1977,7 @@ def test_discover_track_scores_recommendations(tmp_path):
     assert by["LOSE"]["dip_hit"] and tuple(res["summary"]["beat5"]) == (50.0, 2) and tuple(res["summary"]["target_first"]) == (50.0, 2)
     cfg = dataclasses.replace(Settings(), data_dir=str(tmp_path))
     page = web.render_ai(cfg, "t")
-    assert "AI 추천 성적표" in page and "목표 ✓" in page and "손절 ✗" in page and "나스닥(QQQ)보다 더 오름" in page
+    assert "추천 성적 · 2개" in page and "목표 ✓" in page and "손절" in page and "5일 QQQ↑" in page and "50%" in page
 
 
 def test_discover_long_term_picks_tracked(tmp_path):
@@ -2008,7 +2008,7 @@ def test_discover_long_term_picks_tracked(tmp_path):
     assert dc.due_long(datetime(2026, 11, 30, 12, 40, tzinfo=ET), "2026-11-30") == ""
     cfg = dataclasses.replace(Settings(), data_dir=str(tmp_path))
     page = web.render_ai(cfg, "t")
-    assert "장기 추천 (미래 대장주 후보)" in page and "LEAD" in page and "접을 때" in page
+    assert "장기 후보 (1~5년)" in page and "LEAD" in page
 
 
 def test_trade_day_groups_all_sessions_of_one_us_day():
@@ -2064,8 +2064,8 @@ def test_ai_tab_shows_live_holdings_with_prices(tmp_path, monkeypatch):
     monkeypatch.setattr(cf, "load", lambda m=None: lc)
     monkeypatch.setattr(dc, "chart", lambda *a, **k: None)
     page = web.render_ai(dataclasses.replace(lc, mode="paper"), "t")
-    assert "실계좌 AI 매수 (종목당 약 20만원 · 최대 8종목)" in page and "ABCD" in page and "$10.00 → $11.00" in page
-    assert "+10.0%" in page and "+14,000원" in page and "목표 $13.00" in page
+    assert "ABCD" in page and "산 값 <b>$10.00</b> → 지금 <b>$11.00</b>" in page
+    assert "+10.0%" in page and "+14,000원" in page and "목표 $13.00" in page and "손절 $9.00" in page
 
 
 def test_buy_now_picks_top_confidence_and_buys_at_current_price(tmp_path):
