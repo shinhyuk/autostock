@@ -187,14 +187,24 @@ def rule_plan(entry: float, a: float | None) -> dict:
             "size_mult": min(max(RISK_REF / sp, 0.5), 1.5)}
 
 
+UNCERTAIN_DAYS = 3              # 증권사에 들어갔는데 체결 확인이 안 된 주문: 그 종목은 이 기간 다시 주문하지 않고 계좌에서 확인
+GONE_CHECKS = 5                  # 장부엔 있는데 계좌에 없다는 확인이 연달아 이만큼이면 장부에서 뺌 (조회 순간 오류 대비)
+
+
 class Book:
     def __init__(self, folder: str, usdkrw: float = 1400.0, start_krw: float = START_KRW, frac: float = POS_FRAC,
-                 max_pos: int = MAX_POS, trader=None, rules: bool = False, atr_fn=None):
+                 max_pos: int = MAX_POS, trader=None, rules: bool = False, atr_fn=None, account_fn=None, adopt=()):
         """trader(side, symbol, qty, ref_price) → (체결 수량, 체결가) 또는 None. 없으면 가상 체결.
-        rules=True 면 Claude 가 적은 손절·목표 대신 데이터로 정한 규칙(ATR 첫 손절·추적 손절·60거래일·같은 위험 금액)을 쓴다."""
+        rules=True 면 Claude 가 적은 손절·목표 대신 데이터로 정한 규칙(ATR 첫 손절·추적 손절·60거래일·같은 위험 금액)을 쓴다.
+        account_fn() → {"holdings": [{symbol, qty, avg, last}], "open": [{symbol, side, qty, price}]} 실계좌 잔고·미체결.
+        실계좌에서는 사기 전에 이걸로 '이미 있는지·주문이 걸려 있는지·예산 안인지' 확인하고, 늦게 체결된 것을 장부에 넣는다.
+        adopt: 계좌에 이미 있는 종목 중 이 장부가 맡아서 손절·추적 매도할 종목 (사용자가 정함)."""
         self.dir = folder
         self.frac, self.max_pos, self.trader, self.rules = frac, max_pos, trader, rules
         self.atr_fn = atr_fn or atr_pct
+        self.budget_usd = start_krw / usdkrw
+        self.account_fn = account_fn or getattr(trader, "account", None)
+        self.adopt = [x.strip().upper() for x in adopt if x.strip()]
         self.lock = threading.Lock()
         os.makedirs(folder, exist_ok=True)
         try:
@@ -246,8 +256,113 @@ class Book:
         self.save()
         return out
 
+    # ── 실계좌 안전장치 ──────────────────────────────────────────
+    def _account(self):
+        """실계좌 잔고·미체결. 확인 수단이 없으면 None(가상·시험), 조회 실패면 False(사지 않음)."""
+        if not (self.trader and self.account_fn):
+            return None
+        try:
+            a = self.account_fn()
+            return {"hold": {h["symbol"]: h for h in a.get("holdings") or [] if h.get("qty", 0) > 0},
+                    "open": list(a.get("open") or [])}
+        except Exception as e:
+            log.warning("AI 발굴 실계좌: 계좌 조회 실패 %s", e)
+            return False
+
+    def _today_sent(self, now: datetime) -> list[dict]:
+        d = now.astimezone(market_hours.ET).date().isoformat()
+        return [x for x in self.s.get("sent", []) if x["ts"][:10] == d]
+
+    def buy_block(self, sym: str, amount_usd: float, now: datetime, acct) -> tuple[str, bool]:
+        """실계좌 매수 전 점검. (막는 이유 또는 '', 그 주문을 아예 버릴지)."""
+        if acct is False:
+            return "계좌 조회 실패 — 안전을 위해 안 삼", False
+        today = self._today_sent(now)
+        if any(x["symbol"] == sym for x in today):
+            return "오늘 이미 주문한 종목", True
+        hold = (self.s.get("hold_off") or {}).get(sym)
+        if hold and now < datetime.fromisoformat(hold):
+            return "체결 확인 안 된 주문이 있어 계좌 확인 중", True
+        if acct:
+            if sym in acct["hold"]:
+                return "이미 계좌에 있는 종목", True
+            if any(o["symbol"] == sym for o in acct["open"]):
+                return "미체결 주문이 걸려 있는 종목", True
+        if len(today) >= self.max_pos:
+            return f"오늘 주문 {len(today)}번 — 하루 한도", False
+        if sum(x["qty"] * x["px"] for x in today) + amount_usd > self.budget_usd * 1.05:
+            return "오늘 주문 금액 한도", False
+        prices = self.s.get("prices", {})
+        expo = sum(p["qty"] * prices.get(s_, p["entry"]) for s_, p in self.s["positions"].items())
+        if acct:
+            expo += sum(o["qty"] * o["price"] for o in acct["open"] if o["side"] == "buy")
+        if expo + amount_usd > self.budget_usd * 1.05:
+            return "AI 예산을 다 씀", False
+        return "", False
+
+    def _adopt(self, sym: str, qty: int, h: dict, now: datetime, why: str, info: dict | None = None) -> None:
+        """계좌에 있는 종목을 장부에 넣어 손절·추적 매도로 관리한다. 손절선은 지금 가격 기준 규칙으로."""
+        last = h.get("last") or h.get("avg")
+        entry = h.get("avg") or last
+        if not last or not entry:
+            return
+        pl = rule_plan(last, self.atr_fn(sym))
+        info = info or {}
+        self.s["positions"][sym] = {"qty": qty, "entry": entry, "stop": pl["stop"], "stop0": pl["stop"], "atr": pl["atr"],
+                                    "high": max(entry, last), "plan": "trail",
+                                    "target": info.get("target") or round(last * (1 + 2 * pl["stop_pct"]), 4),
+                                    "ts": now.isoformat(), "until": (now + timedelta(days=RULE_DAYS)).isoformat(),
+                                    "thesis": info.get("thesis", ""), "theme": info.get("theme", ""), "adopted": why}
+        self.s["cash"] -= qty * entry
+        self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "buy", "symbol": sym, "qty": qty, "price": entry, "note": why})
+
+    def reconcile(self, acct, now: datetime) -> None:
+        """실계좌와 장부 맞추기: 늦게 체결된 주문·넘겨받을 종목은 장부에 넣고, 계좌에서 사라진 종목은 뺀다."""
+        if not acct:
+            return
+        hold = acct["hold"]
+        for x in self.s.get("sent", []):
+            if x.get("res") != "uncertain":
+                continue
+            sym, h = x["symbol"], hold.get(x["symbol"])
+            if sym not in self.s["positions"] and h:
+                self._adopt(sym, h["qty"], h, now, "늦게 체결된 것 확인", x)
+                x["res"] = "late_fill"
+            elif not h and not any(o["symbol"] == sym for o in acct["open"]) and \
+                    now >= datetime.fromisoformat(self.s.get("hold_off", {}).get(sym, now.isoformat())):
+                x["res"] = "none"
+        for sym in self.adopt:
+            if sym in self.s["positions"] or sym in self.s.get("adopted", []):
+                continue
+            if hold.get(sym):
+                self._adopt(sym, hold[sym]["qty"], hold[sym], now, "넘겨받음")
+                self.s.setdefault("adopted", []).append(sym)
+        for sym, pos in list(self.s["positions"].items()):
+            q = (hold.get(sym) or {}).get("qty", 0)
+            if q >= pos["qty"]:
+                pos.pop("missing", None)
+            elif q > 0:
+                self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "sell_part", "symbol": sym, "qty": pos["qty"] - q,
+                                          "price": hold[sym].get("last") or pos["entry"], "note": "계좌 수량에 맞춤"})
+                self.s["cash"] += (pos["qty"] - q) * (hold[sym].get("last") or pos["entry"])
+                pos["qty"] = q
+            else:
+                pos["missing"] = pos.get("missing", 0) + 1
+                if pos["missing"] >= GONE_CHECKS:
+                    px = self.s.get("prices", {}).get(sym, pos["entry"])
+                    self.s["cash"] += pos["qty"] * px
+                    self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "sell", "symbol": sym, "qty": pos["qty"], "price": px,
+                                              "pnl_pct": round((px / pos["entry"] - 1) * 100, 2), "why": "계좌에 없음",
+                                              "entry": pos["entry"], "entry_ts": pos["ts"]})
+                    del self.s["positions"][sym]
+
     def step(self, now: datetime, quote_fn=chart) -> None:
         """대기 주문 체결·만료, 보유 종목 손절·목표·기간 만료. 최근 5분봉 고가·저가로 판단."""
+        acct = None
+        if self.trader and self.account_fn and (self.s["positions"] or self.s["orders"] or self.adopt
+                                                or any(x.get("res") == "uncertain" for x in self.s.get("sent", []))):
+            acct = self._account()
+            self.reconcile(acct, now)
         syms = {o["symbol"] for o in self.s["orders"]} | set(self.s["positions"])
         if self.s.get("bench") is None:
             d = quote_fn("QQQ", "1d", "5m")
@@ -273,6 +388,8 @@ class Book:
                 if trail and not why:                         # 최고 종가에서 4×ATR 아래로 손절선을 끌어올림 (내리지는 않음)
                     pos["high"] = max(pos.get("high", pos["entry"]), max(b[4] for b in new))
                     pos["stop"] = round(max(pos["stop"], pos["high"] - RULE_K * pos["atr"]), 4)
+                if why and self.trader and acct and any(o["symbol"] == sym and o["side"] == "sell" for o in acct["open"]):
+                    why = None                                # 이미 매도 주문이 걸려 있음 → 겹쳐 내지 않음
                 if why and self.trader:                       # 실계좌: 실제로 팔고 체결가로 기록 (안 팔리면 다음에 다시)
                     got = self.trader("sell", sym, pos["qty"], last)
                     if not got:
@@ -301,17 +418,39 @@ class Book:
                             continue                          # 이미 저점 위로 반등 → 다음 기회까지 대기 주문 유지
                         if time.time() - o.get("tried", 0) < 240:
                             continue                          # 실패 뒤 다시 시도는 4분 간격
+                        want = int(amount / last)
+                        if acct is None and self.account_fn:
+                            acct = self._account()
+                        block, drop = self.buy_block(sym, want * last, now, acct)
+                        if block:
+                            o["err"] = block
+                            if drop:
+                                self.s["orders"].remove(o)
+                                self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "skip", "symbol": sym, "why": block})
+                            continue
                         o["tried"] = time.time()
-                        got = self.trader("buy", sym, int(amount / last), last)
+                        rec = {"ts": now.astimezone(market_hours.ET).isoformat(), "symbol": sym, "qty": want, "px": last,
+                               "target": o.get("target"), "thesis": o.get("thesis", ""), "theme": o.get("theme", "")}
+                        self.s.setdefault("sent", []).append(rec)
+                        self.save()                           # 주문 보내기 전에 기록 (도중에 꺼져도 다시 안 보냄)
+                        got = self.trader("buy", sym, want, last)
                         qty, entry = got if got else (0, entry)
                         if not qty:
-                            o["fails"] = o.get("fails", 0) + 1
                             o["err"] = getattr(self.trader, "last_error", "") or "주문 실패"
-                            if o["fails"] >= 3:               # 세 번 안 되면 그 추천은 포기
+                            if getattr(self.trader, "sent", True):   # 증권사에 들어갔는데 체결 확인 안 됨 → 다시 주문하지 않음
+                                rec["res"] = "uncertain"
+                                self.s.setdefault("hold_off", {})[sym] = (now + timedelta(days=UNCERTAIN_DAYS)).isoformat()
                                 self.s["orders"].remove(o)
-                                self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "give_up", "symbol": sym})
-                        if not qty:
+                                self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "uncertain", "symbol": sym, "qty": want,
+                                                          "why": o["err"]})
+                            else:                             # 증권사가 거절(주문 없음) → 기록 지우고 4분 뒤 다시, 세 번이면 포기
+                                self.s["sent"].remove(rec)
+                                o["fails"] = o.get("fails", 0) + 1
+                                if o["fails"] >= 3:
+                                    self.s["orders"].remove(o)
+                                    self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "give_up", "symbol": sym})
                             continue
+                        rec["res"] = "filled"
                     if qty >= 1:
                         self.s["cash"] -= qty * entry
                         pos = {"qty": qty, "entry": entry, "stop": o["stop"], "target": o["target"],
@@ -373,7 +512,8 @@ def kis_trader(broker, quote_fn=chart):
     from .brokers import kis
 
     def trade(side: str, sym: str, qty: int, ref: float):
-        trade.last_error = ""
+        trade.last_error, trade.sent = "", False
+        broker.order_state = ""
         if qty < 1:
             trade.last_error = "수량 0 (예산·주가 확인)"
             return None
@@ -392,11 +532,16 @@ def kis_trader(broker, quote_fn=chart):
         except Exception as e:
             log.warning("AI 발굴 실매매 %s %s 실패: %s", side, sym, e)
             trade.last_error = f"{type(e).__name__}: {e}"[:120]
+            trade.sent = getattr(broker, "order_state", "sending") in ("sending", "sent")
             return None
+        trade.sent = getattr(broker, "order_state", "sent") in ("sending", "sent")
         if not f:
-            trade.last_error = "미체결로 취소됨 (지정가에 안 닿음)"
+            trade.last_error = "체결 확인 안 됨 — 같은 종목은 다시 주문하지 않고 계좌에서 확인"
         return (f.qty, f.price) if f else None
-    trade.last_error = ""
+
+    def account():
+        return {"holdings": broker.holdings(), "open": broker.open_orders()}
+    trade.last_error, trade.sent, trade.account = "", False, account
     return trade
 
 
@@ -692,7 +837,9 @@ def live_book(live_cfg_fn):
         from .brokers.kis import KISBroker
         from . import webdata
         _live["trader"] = kis_trader(KISBroker(webdata._client(lc, lc.kis_real), lc.kis_real.account_no, lc.kis_real.account_product))
-    return Book(os.path.join(lc.data_dir, "discover_live"), lc.usdkrw, budget, *live_sizing(lc), _live["trader"], rules=True)
+    adopt = [x for x in (getattr(lc, "discover_live_adopt", "") or "").split(",") if x.strip()]
+    return Book(os.path.join(lc.data_dir, "discover_live"), lc.usdkrw, budget, *live_sizing(lc), _live["trader"], rules=True,
+                adopt=adopt)
 
 
 def live_sizing(lc) -> tuple[float, int]:
@@ -748,28 +895,30 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
             sess = tradable(now)
             if sess and os.environ.get("ANTHROPIC_API_KEY") and time.time() - book.s.get("news_polled", 0) >= NEWS_EVERY:
                 try:
-                    r = news_step(cfg, book, live, now)
+                    r = news_step(cfg, book, live if sess == "regular" else None, now)   # 실계좌 매수는 정규장에서만
                     if r and r["alert"]["is_event"]:
                         log.info("속보: %s → 매수 %s", r["alert"]["headline"], ", ".join(r["bought"]) or "없음")
                 except Exception as e:
                     log.info("속보 감시 실패: %s", e)
                     book.s["news_polled"] = time.time(); book.save()
             tok = getattr(live_cfg_fn(), "discover_buy_now", "") if (live and live_cfg_fn) else ""
-            if sess and live and tok and live.s.get("buy_now_done") != tok and len(live.s["positions"]) < live.max_pos:
+            if sess == "regular" and live and tok and live.s.get("buy_now_done") != tok and len(live.s["positions"]) < live.max_pos:
                 got = (seed_from_recent(book.dir, live, now, n=1, require_empty=False)   # 설정으로 요청한 '지금 1개 사기'
                        or force_one(book.dir, live, now))                               # 조건 맞는 게 없으면 아무거나 1개
                 if got:
                     live.s["buy_now_done"] = tok; live.save()                          # 주문이 실제로 걸린 뒤에만 완료 처리
                     log.info("AI 발굴: 요청한 즉시 매수 %s", got[0])
-                    live.step(now, lambda sym, rng="5d", interval="5m": chart(sym, rng, interval, prepost=True))
-            if sess and live and not live.s["positions"] and not live.s["orders"]:
-                got = seed_from_recent(book.dir, live, now)   # 아무것도 없으면 최근 추천 중 좋은 것을 지금 가격으로 바로
+                    live.step(now)
+            today = now.date().isoformat()
+            if sess == "regular" and live and not live.s["positions"] and not live.s["orders"] and live.s.get("seeded") != today:
+                got = seed_from_recent(book.dir, live, now)   # 아무것도 없으면 최근 추천 중 좋은 것을 지금 가격으로 (하루 한 번)
+                live.s["seeded"] = today; live.save()
                 if got:
                     log.info("AI 발굴 실매수: 최근 추천에서 바로 주문 %s", ", ".join(got))
             if sess == "regular":
                 book.step(now)                                # 가상 장부는 정규장에서만
-            if sess and live:                                 # 실계좌: 프리·정규·애프터에서 사고팔기 (시간외 시세 포함)
-                live.step(now, lambda sym, rng="5d", interval="5m": chart(sym, rng, interval, prepost=True))
+            if sess == "regular" and live:                    # 실계좌: 정규장에서만 사고팖 (시간외 주문은 체결 확인이 안 돼 중복 매수가 났음)
+                live.step(now)
         except Exception as e:
             log.info("AI 발굴 루프 오류: %s", e)
         stop.wait(every)

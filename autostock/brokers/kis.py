@@ -238,6 +238,7 @@ class KISBroker:
         self.slip, self.timeout, self.day_slip = limit_slip_pct / 100, fill_timeout, day_slip_pct / 100
         self.v = "V" if client.env == "demo" else "T"
         self.book = book             # 호가 조회 함수(없어도 됨)
+        self.order_state = ""        # 마지막 주문: ""(안 보냄) · sending · sent · rejected
 
     def position(self, symbol: str) -> Position | None:
         j = self.c.call("GET", "/uapi/overseas-stock/v1/trading/inquire-balance", self.v + "TTS3012R",
@@ -348,7 +349,13 @@ class KISBroker:
             else:                   # 미국 매도: 실전 TTTT1006U / 모의 VTTT1001U
                 tr = "VTTT1001U" if self.v == "V" else "TTTT1006U"
         before = self._qty(symbol)
-        j = self.c.call("POST", path, tr, body)
+        self.order_state = "sending"            # 네트워크 오류로 응답을 못 받으면 '보냈을 수도 있음'으로 남는다
+        try:
+            j = self.c.call("POST", path, tr, body)
+        except KISError:
+            self.order_state = "rejected"       # 증권사가 거절 → 주문 없음
+            raise
+        self.order_state = "sent"
         odno = (j.get("output") or {}).get("ODNO", "")
         log.info("주문 접수 %s %s x%d @%.2f (주문번호 %s)", side, symbol, qty, limit, odno)
 
@@ -363,9 +370,25 @@ class KISBroker:
             time.sleep(1.5)
             filled = abs(self._qty(symbol) - before)   # 취소 직전 체결분 반영
         if filled <= 0:
-            log.warning("미체결로 취소됨: %s %s", side, symbol)
+            log.warning("체결 확인 안 됨(취소 요청함, 나중에 체결될 수 있음): %s %s 주문번호 %s", side, symbol, odno)
             return None
         return Fill(symbol, side, min(filled, qty), self._fill_price(symbol, side, odno) or limit)
+
+    def open_orders(self) -> list[dict]:
+        """미체결 주문 (실전 전용, 미국 전체). [{symbol, side, qty, price, odno}]. 모의투자는 조회 API 가 없어 빈 목록."""
+        if self.v == "V":
+            return []
+        j = self.c.call("GET", "/uapi/overseas-stock/v1/trading/inquire-nccs", "TTTS3018R",
+                        {"CANO": self.cano, "ACNT_PRDT_CD": self.prdt, "OVRS_EXCG_CD": "NASD", "SORT_SQN": "DS",
+                         "CTX_AREA_FK200": "", "CTX_AREA_NK200": ""})
+        out = []
+        for r in j.get("output") or []:
+            q = int(_num(r.get("nccs_qty")))
+            sym = (r.get("pdno") or "").strip()
+            if q > 0 and sym:
+                out.append({"symbol": sym, "side": "sell" if r.get("sll_buy_dvsn_cd") == "01" else "buy", "qty": q,
+                            "price": _num(r.get("ft_ord_unpr3")), "odno": r.get("odno", "")})
+        return out
 
     def _cancel(self, symbol: str, odno: str, qty: int, day: bool = False) -> None:
         body = {"CANO": self.cano, "ACNT_PRDT_CD": self.prdt, "OVRS_EXCG_CD": EXCD_ORDER[symbol],

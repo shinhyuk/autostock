@@ -10,7 +10,7 @@ import httpx2 as httpx
 import pytest
 
 from autostock.brain import ClaudeBrain
-from autostock.brokers.kis import KISBroker, KISClient, KISMarket
+from autostock.brokers.kis import KISBroker, KISClient, KISError, KISMarket
 from autostock.brokers.paper import PaperBroker
 from autostock.config import Settings
 from autostock.engine import Engine
@@ -224,6 +224,9 @@ class FakeHTTP:
             return self._resp(self.present)
         if name == "inquire-ccnl":
             return self._resp({"output": [{"odno": "77", "ft_ccld_unpr3": "30.05"}]})
+        if name == "inquire-nccs":
+            return self._resp({"output": [{"pdno": "SOXL", "sll_buy_dvsn_cd": "02", "nccs_qty": "5", "ft_ord_unpr3": "30.90", "odno": "77"},
+                                          {"pdno": "EROC", "sll_buy_dvsn_cd": "01", "nccs_qty": "0", "ft_ord_unpr3": "7", "odno": "78"}]})
         raise AssertionError(name)
 
 
@@ -266,6 +269,24 @@ def test_kis_unfilled_order_is_cancelled(kis):
     assert b.buy("SOXL", 5, 30.0) is None
     cancel = [x for x in c.http.calls if x[0] == "order-rvsecncl"]
     assert cancel and cancel[0][1] == "VTTT1004U" and cancel[0][2]["ORGN_ODNO"] == "77"
+
+
+def test_kis_unconfirmed_order_is_reported_as_sent(kis):
+    """체결 확인 전에 취소를 요청해도 증권사에 주문이 남아 나중에 체결될 수 있다 → 'sent' 로 알려 다시 주문하지 않게 한다."""
+    from autostock import discover as dc
+    c, b = kis("real", fill=False)
+    tr = dc.kis_trader(b, quote_fn=lambda *a, **k: {"meta": {"exchangeName": "NMS"}, "bars": []})
+    assert tr("buy", "SOXL", 5, 30.0) is None and tr.sent and b.order_state == "sent"
+    assert b.open_orders() == [{"symbol": "SOXL", "side": "buy", "qty": 5, "price": 30.9, "odno": "77"}]
+    assert tr.account()["open"][0]["symbol"] == "SOXL"
+    orig = c.call
+    def reject(method, path, tr_id, body):
+        if method == "POST" and path.endswith("order"):
+            raise KISError("APBK0918 거절")
+        return orig(method, path, tr_id, body)
+    c.call = reject
+    assert tr("buy", "SOXL", 5, 30.0) is None and not tr.sent and b.order_state == "rejected"   # 거절 = 주문 없음 → 다시 시도해도 됨
+    assert "APBK0918" in tr.last_error
 
 
 def test_run_exit_modes(rig):
@@ -2065,9 +2086,20 @@ def test_ai_tab_shows_live_holdings_with_prices(tmp_path, monkeypatch):
     book.s["prices"] = {"ABCD": 11.0}; book.save()
     monkeypatch.setattr(cf, "load", lambda m=None: lc)
     monkeypatch.setattr(dc, "chart", lambda *a, **k: None)
+    from autostock import webdata
+    monkeypatch.setattr(webdata, "_acct_cache", {})
+    page = web.render_ai(dataclasses.replace(lc, mode="paper"), "t")                 # 잔고를 아직 못 받음 → AI 장부로
+    assert "<div class=tot>154,000원</div>" in page and "+14,000원 (+10.0%)" in page and "10주 · ABCD" in page
+    assert "손절 $9.00 · -18%" in page
+    # 증권사 잔고가 있으면 계좌 전체를 토스처럼: 큰 금액 순, 이름·수량 / 평가금액·손익. AI 가 맡은 종목만 손절선 표시
+    monkeypatch.setattr(webdata, "_acct_cache", {"live": {"holdings": [
+        {"symbol": "ABCD", "name": "에이비", "qty": 10, "avg": 10.0, "last": 11.0, "value": 110.0, "pnl": 10.0, "pnl_pct": 10.0},
+        {"symbol": "FTNT", "name": "포티넷", "qty": 30, "avg": 140.0, "last": 150.0, "value": 4500.0, "pnl": 300.0, "pnl_pct": 7.14}],
+        "summary": {"usd_rate": 1400.0, "total_krw": 9_000_000, "cash_krw": 1_000_000}}})
     page = web.render_ai(dataclasses.replace(lc, mode="paper"), "t")
-    assert "ABCD" in page and "산 값 <b>$10.00</b> → 지금 <b>$11.00</b>" in page
-    assert "+10.0%" in page and "+14,000원" in page and "목표 $13.00" in page and "손절 $9.00" in page
+    assert "<div class=tot>6,454,000원</div>" in page and "+434,000원 (+7.2%)" in page and "<h2>보유 2</h2>" in page
+    assert page.index("포티넷") < page.index("에이비") and "6,300,000원" in page and "+420,000원 (+7.1%)" in page
+    assert page.count("<span class='bd buy'>AI</span>") == 1 and "총자산 <b>900만</b>" in page
 
 
 def test_buy_now_picks_top_confidence_and_buys_at_current_price(tmp_path):
@@ -2123,7 +2155,7 @@ def test_seed_from_recent_buys_best_recent_picks_at_current_price(tmp_path):
 def test_trader_failure_reason_shown_on_order(tmp_path):
     from autostock import discover as dc
     def trader(side, sym, qty, ref):
-        trader.last_error = "APBK0918 주문 거절"; return None
+        trader.last_error, trader.sent = "APBK0918 주문 거절", False; return None      # 증권사가 거절 → 주문 없음
     trader.last_error = ""
     live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 5, trader)
     live.s["orders"].append({"symbol": "AAA", "buy_below": 5.05, "stop": 4, "target": 9, "horizon_days": 10, "ts": "x",
@@ -2131,6 +2163,101 @@ def test_trader_failure_reason_shown_on_order(tmp_path):
     q = lambda sym, rng="5d", interval="5m": {"meta": {}, "bars": [(1, 5, 5.01, 4.99, 5, 1)]}
     live.step(datetime(2026, 12, 4, 10, 0, tzinfo=ET), q)
     assert live.s["orders"][0]["err"] == "APBK0918 주문 거절" and live.s["orders"][0]["fails"] == 1
+    assert not live.s["sent"]                                                     # 거절된 주문은 '오늘 주문함'에 안 셈 → 다시 시도 가능
+
+
+def _live_order(sym, px, now):
+    return {"symbol": sym, "buy_below": round(px * 1.03, 4), "stop": px * .9, "target": px * 1.2, "horizon_days": 10,
+            "ts": now.isoformat(), "expires": (now + timedelta(hours=20)).isoformat(), "thesis": "t", "theme": "t", "confidence": .8}
+
+
+def test_live_order_sent_but_unconfirmed_is_never_resent_and_late_fill_is_adopted(tmp_path):
+    """12/4 사고 재현: 주문이 증권사에 들어갔는데 20초 안에 체결 확인이 안 되면, 예전엔 '실패'로 보고 4분마다 다시 주문했다
+    (나중에 전부 체결 → 한도의 몇 배). 이제는 같은 종목을 다시 주문하지 않고, 계좌에 나타나면 장부에 넣어 관리한다."""
+    from autostock import discover as dc
+    acct = {"holdings": [], "open": []}
+    calls = []
+    def trader(side, sym, qty, ref):
+        calls.append((side, sym, qty))
+        trader.sent, trader.last_error = True, "체결 확인 안 됨"
+        acct["open"].append({"symbol": sym, "side": side, "qty": qty, "price": ref * 1.03})   # 증권사엔 주문이 살아 있음
+        return None
+    trader.account = lambda: acct
+    live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 5, trader, rules=True, atr_fn=lambda s_: 0.05)
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=ET)
+    live.s["orders"].append(_live_order("EROC", 7.0, now))
+    t = int(now.timestamp())
+    q = lambda sym, rng="5d", interval="5m", prepost=False: {"meta": {}, "bars": [(t, 7.0, 7.02, 6.98, 7.0, 1)]}
+    live.step(now, q)
+    assert len(calls) == 1 and not live.s["orders"] and live.s["sent"][0]["res"] == "uncertain"
+    # 대기 주문이 다시 생겨도(재추천·자동 채우기) 같은 종목은 다시 안 보냄
+    for k in range(1, 6):
+        live.s["orders"].append(_live_order("EROC", 7.0, now))
+        live.s["checked"] = 0
+        live.step(now + timedelta(minutes=5 * k), q)
+    assert len(calls) == 1
+    # 장이 열리고 늦게 체결 → 계좌에 나타남 → 장부에 넣고 추적 손절로 관리
+    acct["open"].clear(); acct["holdings"].append({"symbol": "EROC", "qty": 28, "avg": 7.1, "last": 7.3})
+    live.step(now + timedelta(hours=1), q)
+    pos = live.s["positions"]["EROC"]
+    assert pos["qty"] == 28 and pos["entry"] == 7.1 and pos["plan"] == "trail" and live.s["sent"][0]["res"] == "late_fill"
+    assert pos["stop"] < 7.3
+
+
+def test_live_buy_checks_real_account_before_ordering(tmp_path):
+    from autostock import discover as dc
+    acct = {"holdings": [{"symbol": "FTNT", "qty": 30, "avg": 140, "last": 150}],
+            "open": [{"symbol": "BFLY", "side": "buy", "qty": 25, "price": 5.6}]}
+    calls = []
+    def trader(side, sym, qty, ref):
+        calls.append(sym); acct["holdings"].append({"symbol": sym, "qty": qty, "avg": ref, "last": ref}); return (qty, ref)
+    trader.account = lambda: acct
+    live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 2, trader)
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=ET)
+    for sym in ("FTNT", "BFLY", "AAA"):
+        live.s["orders"].append(_live_order(sym, 10.0, now))
+    t = int(now.timestamp())
+    q = lambda sym, rng="5d", interval="5m", prepost=False: {"meta": {}, "bars": [(t, 10.0, 10.02, 9.98, 10.0, 1)]}
+    live.step(now, q)
+    assert calls == ["AAA"]                                         # 계좌에 있는 FTNT·미체결 걸린 BFLY 는 안 삼
+    tr = [json.loads(x) for x in open(live.p("trades.jsonl"))]
+    assert {x["symbol"]: x["why"] for x in tr if x["kind"] == "skip"} == {"FTNT": "이미 계좌에 있는 종목", "BFLY": "미체결 주문이 걸려 있는 종목"}
+    # 하루 주문 한도: 팔고 나서 자리가 나도 그날은 최대 종목 수(2)만큼만 주문
+    live.s["orders"].append(_live_order("BBB", 10.0, now)); live.s["checked"] = 0
+    live.step(now + timedelta(minutes=5), q)
+    assert calls == ["AAA", "BBB"]
+    live.s["positions"].clear(); live.s["checked"] = 0
+    live.s["orders"].append(_live_order("CCC", 10.0, now))
+    live.step(now + timedelta(minutes=10), q)
+    assert calls == ["AAA", "BBB"] and live.s["orders"][0]["err"].startswith("오늘 주문 2번")
+    # 계좌 조회가 안 되면 사지 않음
+    live2 = dc.Book(str(tmp_path / "l2"), 1400, 1_000_000, 0.2, 5, trader, account_fn=lambda: (_ for _ in ()).throw(RuntimeError("x")))
+    live2.s["orders"].append(_live_order("DDD", 10.0, now))
+    live2.step(now, q)
+    assert "DDD" not in calls and live2.s["orders"][0]["err"].startswith("계좌 조회 실패")
+
+
+def test_live_adopts_requested_holdings_and_drops_sold_ones(tmp_path):
+    from autostock import discover as dc
+    acct = {"holdings": [{"symbol": "EROC", "qty": 100, "avg": 7.2, "last": 7.4}, {"symbol": "SOXS", "qty": 117, "avg": 38, "last": 35}],
+            "open": []}
+    def trader(side, sym, qty, ref):
+        return (qty, ref)
+    trader.account = lambda: acct
+    live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 5, trader, rules=True, atr_fn=lambda s_: 0.05, adopt=["eroc"])
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=ET)
+    t = int(now.timestamp())
+    q = lambda sym, rng="5d", interval="5m", prepost=False: {"meta": {}, "bars": [(t, 7.4, 7.45, 7.35, 7.4, 1)]}
+    live.step(now, q)
+    assert set(live.s["positions"]) == {"EROC"} and live.s["positions"]["EROC"]["qty"] == 100   # 정한 종목만 넘겨받음 (SOXS 는 안 건드림)
+    assert live.buy_block("NEW", 100, now, live._account())[0] == "AI 예산을 다 씀"            # 넘겨받은 금액이 예산을 넘으면 새로 안 삼
+    acct["holdings"] = [h for h in acct["holdings"] if h["symbol"] != "EROC"]                   # 사용자가 직접 팖
+    for k in range(dc.GONE_CHECKS):
+        live.s["checked"] = 0
+        live.step(now + timedelta(minutes=k + 1), q)
+    assert not live.s["positions"] and live.s["adopted"] == ["EROC"]
+    live.step(now + timedelta(minutes=30), q)
+    assert not live.s["positions"]                                                              # 한 번 넘겨받은 건 다시 안 넘겨받음
 
 
 def test_news_step_event_buys_fast_and_skips_chased(tmp_path):
@@ -2194,9 +2321,9 @@ def test_every_page_address_opens_new_screen_with_two_tabs(tmp_path, monkeypatch
     from autostock import web
     cfg = dataclasses.replace(Settings(), data_dir=str(tmp_path))
     me = web.render_ai(cfg, "t")
-    assert "내 현황" in me and "AI 추천" in me and "view=picks" in me and "<h2>보유</h2>" in me and "최근 추천" not in me
+    assert "내 현황" in me and "AI 추천" in me and "view=picks" in me and "<h2>보유 0</h2>" in me and "최근 추천" not in me
     pk = web.render_ai(cfg, "t", view="picks")
-    assert "속보 감시" in pk and "<h2>보유</h2>" not in pk
+    assert "속보 감시" in pk and "<h2>보유" not in pk
     src = open(web.__file__, encoding="utf-8").read()
     assert 'if u.path == "/":' in src and "render_ai(config.load(\"paper\"), token, view=" in src
 
