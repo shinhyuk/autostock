@@ -2081,7 +2081,7 @@ def test_buy_now_picks_top_confidence_and_buys_at_current_price(tmp_path):
     rows = [R("LOW", .4, 10), R("MID", .6, 10), R("TOP", .8, 20), R("TINY", .9, 1.5, hard="price"), R("BAD", .95, 10, stop=11)]
     now = datetime(2026, 12, 4, 7, 31, tzinfo=ET)
     assert dc.buy_now(rows, live, now) == ["TOP", "MID"]                 # 확신도 순, 최대 2개, 거를 것 거름
-    assert live.s["orders"][0]["buy_below"] == round(20 * 1.01, 4)
+    assert live.s["orders"][0]["buy_below"] == round(20 * 1.03, 4)
     day = int(now.timestamp())
     px = {"TOP": 20.1, "MID": 10.05}
     q = lambda sym, rng="5d", interval="5m": {"meta": {}, "bars": [(day + 60, px.get(sym, 500), px.get(sym, 500) * 1.005, px.get(sym, 500) * 0.995, px.get(sym, 500), 1000)]}
@@ -2114,7 +2114,7 @@ def test_seed_from_recent_buys_best_recent_picks_at_current_price(tmp_path):
     live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 5)
     got = dc.seed_from_recent(str(folder), live, now, q)
     assert got == ["AAA", "CCC"]                                  # BBB 는 지금 가격(9.5)이 목표(9) 위라 안 삼, 확신 낮음·$2 미만·오래된 것 제외
-    assert live.s["orders"][0]["buy_below"] == round(5.5 * 1.01, 4)
+    assert live.s["orders"][0]["buy_below"] == round(5.5 * 1.03, 4)
     assert dc.seed_from_recent(str(folder), live, now, q) == []    # 이미 주문이 있으면 다시 안 걺
     nxt = dc.next_run_kst(datetime(2026, 12, 4, 17, 0, tzinfo=ET))   # 금요일 오후 → 다음 회차는 월요일 07:30 ET
     assert nxt.strftime("%m-%d %H:%M") == "12-07 21:30"
@@ -2162,3 +2162,29 @@ def test_news_step_event_buys_fast_and_skips_chased(tmp_path):
     r2 = dc.news_step(cfg, book, live, now, fetch=lambda qs: [{**heads[0], "title": "Stocks mixed as investors await data"}],
                       screen=lambda h: (quiet, {}), ask=None, quote_fn=quote)
     assert r2["bought"] == [] and book.s["event_n"] == 1
+
+
+def test_kis_buy_now_uses_marketable_limit_above_ask(kis):
+    c, b = kis("real")
+    seen = {}
+    b.book = lambda sym: (10.05, 10.10)                       # (매수호가, 매도호가)
+    b._order = lambda side, sym, qty, limit: seen.update(side=side, limit=limit) or None
+    b.buy_now("ABCD", 3, 10.0)
+    assert seen == {"side": "buy", "limit": round(10.10 * 1.03, 2)}   # 매도호가 위 3% → 매도호가에 즉시 체결
+    b.book = None
+    b.buy_now("ABCD", 3, 10.0)
+    assert seen["limit"] == round(10.0 * 1.03, 2)
+
+
+def test_discover_buy_now_setting_buys_one_once(tmp_path, monkeypatch):
+    from autostock import discover as dc
+    folder = tmp_path / "discover"; folder.mkdir()
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=ET)
+    P = lambda s_, c, last: {"symbol": s_, "name": s_, "theme": "t", "thesis": "t", "confidence": c, "last": last, "buy_below": last,
+                             "stop": last * .9, "target": last * 1.2, "horizon_days": 10, "ok": True, "why": ""}
+    (folder / "picks.jsonl").write_text(json.dumps({"ts": (now - timedelta(hours=2)).isoformat(), "picks": [P("AAA", .8, 5), P("BBB", .7, 6)]}) + "\n")
+    q = lambda sym, rng="5d", interval="5m", prepost=False: {"meta": {}, "bars": [(int(now.timestamp()) - 60, 5, 5.01, 4.99, {"AAA": 5.0, "BBB": 6.0}.get(sym, 5), 1)]}
+    live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 5)
+    live.s["positions"]["OLD"] = {"qty": 1, "entry": 1, "stop": .5, "target": 2, "ts": now.isoformat(), "until": now.isoformat(), "thesis": "", "theme": ""}
+    assert dc.seed_from_recent(str(folder), live, now, q) == []                        # 보유가 있으면 자동 채우기는 안 함
+    assert dc.seed_from_recent(str(folder), live, now, q, n=1, require_empty=False) == ["AAA"]   # 요청한 1개는 삼

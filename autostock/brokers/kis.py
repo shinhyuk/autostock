@@ -422,5 +422,12 @@ class KISBroker:
     def buy(self, symbol: str, qty: int, ref_price: float) -> Fill | None:
         return self._order("buy", symbol, qty, self._limit("buy", symbol, ref_price))
 
+    def buy_now(self, symbol: str, qty: int, ref_price: float, pct: float = 3.0) -> Fill | None:
+        """바로 사기: 미국 매수는 시장가가 없어서, 지금가·매도호가 중 높은 값보다 pct% 위 지정가로 낸다.
+        지정가가 매도호가보다 높으므로 매도호가에 즉시 체결된다 (실제 체결가는 보통 지금 호가 근처)."""
+        bk = self.book(symbol) if self.book else None
+        base = max(ref_price, bk[1]) if bk and bk[1] else ref_price
+        return self._order("buy", symbol, qty, round(base * (1 + pct / 100), 2))
+
     def sell(self, symbol: str, qty: int, ref_price: float) -> Fill | None:
         return self._order("sell", symbol, qty, self._limit("sell", symbol, ref_price))

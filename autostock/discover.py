@@ -346,7 +346,10 @@ def kis_trader(broker, quote_fn=chart):
                 return None
             kis.EXCD_QUOTE[sym] = code
         try:
-            f = broker.buy(sym, qty, ref) if side == "buy" else broker.sell(sym, qty, ref)
+            if side == "buy":                         # 늦지 않게: 매도호가에 바로 체결되는 지정가 (사실상 시장가)
+                f = broker.buy_now(sym, qty, ref) if hasattr(broker, "buy_now") else broker.buy(sym, qty, ref)
+            else:
+                f = broker.sell(sym, qty, ref)
         except Exception as e:
             log.warning("AI 발굴 실매매 %s %s 실패: %s", side, sym, e)
             trade.last_error = f"{type(e).__name__}: {e}"[:120]
@@ -379,7 +382,7 @@ def buy_now(rows: list[dict], live: Book, now: datetime, n: int = BUY_PER_RUN, m
             break
         if sym in live.s["positions"] or any(o["symbol"] == sym for o in live.s["orders"]):
             continue
-        live.s["orders"].append({"symbol": sym, "buy_below": round(r["last"] * 1.01, 4), "stop": r["stop"], "target": r["target"],
+        live.s["orders"].append({"symbol": sym, "buy_below": round(r["last"] * 1.03, 4), "stop": r["stop"], "target": r["target"],
                                  "horizon_days": max(5, min(60, r["horizon_days"])), "ts": now.isoformat(),
                                  "expires": (now + timedelta(hours=20)).isoformat(), "thesis": r["thesis"],
                                  "theme": r["theme"], "confidence": r["confidence"], "now": True})
@@ -391,10 +394,11 @@ def buy_now(rows: list[dict], live: Book, now: datetime, n: int = BUY_PER_RUN, m
 HARD_WHY = (("시세 없음", "nodata"), ("< $2", "price"), ("거래대금", "liquidity"))
 
 
-def seed_from_recent(folder: str, live: Book, now: datetime, quote_fn=chart, n: int = BUY_PER_RUN, max_age_h: float = 36) -> list[str]:
+def seed_from_recent(folder: str, live: Book, now: datetime, quote_fn=chart, n: int = BUY_PER_RUN, max_age_h: float = 36,
+                     require_empty: bool = True) -> list[str]:
     """실계좌 장부에 보유도 주문도 없으면, 최근 추천(36시간 안) 중 확신도 높은 것을 '지금 가격'으로 바로 사도록 건다.
     추천 뒤 가격이 움직였으므로 지금 가격으로 다시 확인한다 (손절 < 지금 < 목표 일 때만)."""
-    if live.s["positions"] or live.s["orders"]:
+    if require_empty and (live.s["positions"] or live.s["orders"]):
         return []
     rows = []
     try:
@@ -679,6 +683,13 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                 except Exception as e:
                     log.info("속보 감시 실패: %s", e)
                     book.s["news_polled"] = time.time(); book.save()
+            tok = getattr(live_cfg_fn(), "discover_buy_now", "") if (live and live_cfg_fn) else ""
+            if sess and live and tok and live.s.get("buy_now_done") != tok and len(live.s["positions"]) < live.max_pos:
+                got = seed_from_recent(book.dir, live, now, n=1, require_empty=False)   # 설정으로 요청한 '지금 1개 사기'
+                live.s["buy_now_done"] = tok; live.save()
+                if got:
+                    log.info("AI 발굴: 요청한 즉시 매수 %s", got[0])
+                    live.step(now, lambda sym, rng="5d", interval="5m": chart(sym, rng, interval, prepost=True))
             if sess and live and not live.s["positions"] and not live.s["orders"]:
                 got = seed_from_recent(book.dir, live, now)   # 아무것도 없으면 최근 추천 중 좋은 것을 지금 가격으로 바로
                 if got:

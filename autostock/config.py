@@ -91,6 +91,7 @@ class Settings:
     orb_take_pct: float = 10.0
     orb_trail_pct: float = 3.0
     orb_peers: tuple[str, ...] = ("NVDA", "SOXX")   # 돌파 방향으로 같이 움직여야 하는 종목
+    discover_buy_now: str = ""          # 값을 바꿔 넣으면 다음 거래 시간에 최근 추천 1개를 바로 삼 (한 값당 한 번)
     discover_live_per_krw: float = 0.0  # AI 발굴 실계좌 종목당 금액(원). 0이면 예산의 25%
     discover_live_max: int = 0          # AI 발굴 실계좌 최대 종목 수. 0이면 예산 ÷ 종목당 금액
     discover_live_krw: float = 0.0      # AI 발굴 실계좌 예산(원). 0=끔 (autostock/discover.py)
@@ -240,6 +241,7 @@ def _build(mode: str, modes: tuple[str, ...]) -> Settings:
         engine_off=_s("ENGINE_OFF", "false").lower() in ("true", "1", "yes"),
         discover_live_krw=_f("DISCOVER_LIVE_KRW", 0.0),
         discover_live_per_krw=_f("DISCOVER_LIVE_PER_KRW", 0.0),
+        discover_buy_now=_s("DISCOVER_BUY_NOW"),
         discover_live_max=_i("DISCOVER_LIVE_MAX", 0),
         open_fade=_s("OPEN_FADE", "false").lower() in ("true", "1", "yes"),
         open_fade_min=_i("OPEN_FADE_MIN", 10),
