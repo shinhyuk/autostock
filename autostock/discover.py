@@ -45,7 +45,7 @@ def month_cost(folder: str, model: str = "", month: str | None = None) -> tuple[
     """이번 달 Claude 사용료(달러, 토큰·검색 수로 다시 계산)와 호출 횟수."""
     month = month or datetime.now().strftime("%Y-%m")
     tot, n = 0.0, 0
-    for name in ("picks.jsonl", "long_picks.jsonl"):
+    for name in ("picks.jsonl", "long_picks.jsonl", "news.jsonl"):
         try:
             with open(os.path.join(folder, name), encoding="utf-8") as f:
                 for ln in f:
@@ -265,6 +265,9 @@ class Book:
                     if qty >= 1 and self.trader:              # 실계좌: 지금가 근처 지정가로 실제 매수 (저점 아래로 내려온 뒤라 지금가 ≤ 대략 저점)
                         if last > entry * 1.01:
                             continue                          # 이미 저점 위로 반등 → 다음 기회까지 대기 주문 유지
+                        if time.time() - o.get("tried", 0) < 240:
+                            continue                          # 실패 뒤 다시 시도는 4분 간격
+                        o["tried"] = time.time()
                         got = self.trader("buy", sym, int(min(eq * self.frac, self.s["cash"]) / last), last)
                         qty, entry = got if got else (0, entry)
                         if not qty:
@@ -668,6 +671,14 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                     log.info("추천 채점 실패: %s", e)
                 book.s["tracked"] = time.time(); book.save()
             sess = tradable(now)
+            if sess and os.environ.get("ANTHROPIC_API_KEY") and time.time() - book.s.get("news_polled", 0) >= NEWS_EVERY:
+                try:
+                    r = news_step(cfg, book, live, now)
+                    if r and r["alert"]["is_event"]:
+                        log.info("속보: %s → 매수 %s", r["alert"]["headline"], ", ".join(r["bought"]) or "없음")
+                except Exception as e:
+                    log.info("속보 감시 실패: %s", e)
+                    book.s["news_polled"] = time.time(); book.save()
             if sess and live and not live.s["positions"] and not live.s["orders"]:
                 got = seed_from_recent(book.dir, live, now)   # 아무것도 없으면 최근 추천 중 좋은 것을 지금 가격으로 바로
                 if got:
@@ -770,3 +781,131 @@ def load_track(folder: str) -> dict | None:
             return json.load(f)
     except (FileNotFoundError, ValueError):
         return None
+
+
+# ── 속보 감시: 몇 분마다 뉴스 제목을 훑고, 시장을 움직일 속보면 바로 수혜 종목을 찾아 산다 ──
+NEWS_QUERIES = ("stock market news today", "White House statement stocks", "cybersecurity stocks", "tariff announcement stocks",
+                "FDA approval shares", "defense contract stocks", "AI chip stocks", "merger agreement shares", "quantum computing stocks",
+                "nuclear energy stocks", "earnings surge shares", "government contract awarded")
+NEWS_EVERY = 180                 # 초
+NEWS_PER_POLL = 4                # 한 번에 훑는 검색어 수 (돌아가며)
+EVENT_MAX_PER_DAY = 6
+CHASE_MAX = 0.15                 # 전일 종가보다 이미 15% 넘게 오른 종목은 뒤쫓지 않음
+
+ALERT_SYSTEM = """\
+당신은 미국 주식 속보 감시 담당입니다. 방금 나온 뉴스 제목 목록을 보고, 미국 상장 종목을 몇 시간~며칠 동안 크게 움직일
+'새로운' 사건(정부 성명·행정명령·규제·대형 계약·인수합병·FDA 승인·대형 해킹·실적 쇼크 등)이 있는지 판단하세요.
+- 이미 며칠 된 이야기, 일반 시황 요약, 의견 기사, 작은 종목 홍보성 기사는 사건이 아닙니다.
+- 사건이면 가장 중요한 제목 하나와, 오를 것 같은 미국 상장 수혜 종목 후보(티커)를 최대 5개 적으세요.
+- 확신이 없으면 is_event=false. 모든 설명은 한국어."""
+
+EVENT_SYSTEM = """\
+당신은 방금 나온 속보로 오를 미국 상장 종목을 빠르게 고르는 단기 트레이더입니다. 웹 검색으로 속보 내용과 관련 종목의
+지금 주가 움직임을 확인하고, 후보를 0~3개 고르세요.
+- 실제로 그 사건의 직접 수혜를 받는 종목만 (사업 비중·계약 당사자 등 근거)
+- 이미 크게 올라 버린 종목보다 아직 덜 반영된 종목을 우선. 주가 2달러 미만·장외(OTC)·레버리지 ETF 제외
+- buy_below 는 지금 가격, stop 은 지금 가격보다 5~10% 아래, target 은 근거 있는 수준(보통 +8~20%), horizon_days 는 3~15
+- 근거(thesis)에 어떤 속보 때문인지 적을 것. 확실하지 않으면 빈 목록. 모든 설명은 한국어"""
+
+
+class EventPicks(BaseModel):
+    market_note: str = Field(description="속보 한 줄 요약 (한국어)")
+    picks: list[Pick] = Field(description="후보 0~3개")
+
+
+class Alert(BaseModel):
+    is_event: bool = Field(description="새롭고 주가를 크게 움직일 사건이면 true")
+    headline: str = Field(description="가장 중요한 제목 (없으면 빈 문자열)")
+    why: str = Field(description="왜 중요한지 한 문장 (한국어)")
+    symbols: list[str] = Field(description="수혜 후보 티커 최대 5개")
+    confidence: float = Field(description="확신도 0~1")
+
+
+def news_headlines(queries, timeout: float = 10, max_age_h: float = 3) -> list[dict]:
+    """야후 뉴스 검색에서 최근 기사 제목 (발행 3시간 이내)."""
+    import urllib.parse
+    out, cut = [], time.time() - max_age_h * 3600
+    for q in queries:
+        url = "https://query1.finance.yahoo.com/v1/finance/search?" + urllib.parse.urlencode({"q": q, "newsCount": 10, "quotesCount": 0})
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=timeout) as r:
+                items = json.load(r).get("news") or []
+        except Exception as e:
+            log.info("뉴스 검색 실패 %s: %s", q, e)
+            continue
+        for n in items:
+            t, ts = (n.get("title") or "").strip(), n.get("providerPublishTime") or 0
+            if t and ts >= cut:
+                out.append({"ts": ts, "publisher": n.get("publisher", ""), "title": t,
+                            "tickers": [x for x in (n.get("relatedTickers") or []) if isinstance(x, str)][:5]})
+    return out
+
+
+def screen_news(model: str, heads: list[dict], client=None) -> tuple[Alert, dict]:
+    """새 제목들 중 사건이 있는지 (웹 검색 없이 제목만 보고, 아주 싸게)."""
+    import anthropic
+    client = client or anthropic.Anthropic(timeout=60.0, max_retries=1)
+    text = "\n".join(f"- {datetime.fromtimestamp(h['ts'], market_hours.ET):%m-%d %H:%M} ET · {h['publisher']} · {h['title']}"
+                     + (f" [{', '.join(h['tickers'])}]" if h.get("tickers") else "") for h in heads[:40])
+    resp = client.messages.parse(model=model, max_tokens=4000, system=ALERT_SYSTEM, output_format=Alert,
+                                 messages=[{"role": "user", "content": f"방금 나온 뉴스 제목:\n{text}"}])
+    if resp.parsed_output is None:
+        raise ValueError(f"속보 판단 응답 없음 ({resp.stop_reason})")
+    u = {"in": resp.usage.input_tokens or 0, "out": resp.usage.output_tokens or 0, "search": 0, "model": model}
+    u["usd"] = usage_usd(u, model)
+    return resp.parsed_output, u
+
+
+def chase_guard(rows: list[dict], quote_fn=chart) -> list[dict]:
+    """지금 가격(시간외 포함)으로 다시 확인하고, 전일 종가보다 이미 CHASE_MAX 넘게 오른 종목은 'hard=chased' 로 뺀다."""
+    out = []
+    for r in rows:
+        d = quote_fn(r["symbol"], "1d", "5m", prepost=True) if r.get("last") else None
+        if d and d["bars"]:
+            last = d["bars"][-1][4]
+            prev = (d.get("meta") or {}).get("chartPreviousClose") or (d.get("meta") or {}).get("previousClose")
+            r = {**r, "last": last}
+            if prev and last / prev - 1 > CHASE_MAX:
+                r = {**r, "hard": "chased", "why": f"전일보다 이미 {(last / prev - 1) * 100:.0f}% 올라 안 삼"}
+        out.append(r)
+    return out
+
+
+def news_step(cfg, book: Book, live: Book | None, now: datetime, fetch=news_headlines, screen=None, ask=None, quote_fn=chart) -> dict | None:
+    """속보 감시 한 번: 새 제목 → 사건 판단 → 사건이면 수혜 종목 추천 → 바로 매수. 무엇을 했는지 돌려줌."""
+    s = book.s
+    k = s.get("news_k", 0)
+    qs = [NEWS_QUERIES[(k + i) % len(NEWS_QUERIES)] for i in range(NEWS_PER_POLL)]
+    s["news_k"] = (k + NEWS_PER_POLL) % len(NEWS_QUERIES)
+    seen = set(s.get("news_seen", []))
+    heads = [h for h in fetch(qs) if h["title"] not in seen]
+    s["news_seen"] = (s.get("news_seen", []) + [h["title"] for h in heads])[-800:]
+    s["news_polled"] = time.time()
+    book.save()
+    if not heads:
+        return None
+    day = now.strftime("%Y-%m-%d")
+    if s.get("event_day") != day:
+        s["event_day"], s["event_n"] = day, 0
+    alert, u1 = (screen or (lambda h: screen_news(cfg.model, h)))(heads)
+    rec = {"ts": now.isoformat(), "kind": "alert", "n_heads": len(heads), "usage": u1, **alert.model_dump()}
+    book.log("news.jsonl", rec)
+    if not alert.is_event or alert.confidence < 0.6 or s["event_n"] >= EVENT_MAX_PER_DAY:
+        return {"alert": alert.model_dump(), "bought": []}
+    s["event_n"] += 1; book.save()
+    ctx = (f"방금 속보: {alert.headline}\n중요한 이유: {alert.why}\n떠오르는 후보: {', '.join(alert.symbols) or '없음'}\n"
+           f"오늘(미국 동부) {now:%Y-%m-%d %H:%M}. 지금 보유: {', '.join((live.s['positions'] if live else {}).keys()) or '없음'}.")
+    picks, u2 = (ask or (lambda c: ask_claude(cfg.model, c, system=EVENT_SYSTEM, fmt=EventPicks, max_uses=4)))(ctx)
+    picks.market_note = f"[속보] {alert.headline}"
+    rows = book.add_picks(picks, u2, now, quote_fn)
+    for r in rows:
+        r["src"] = "news"
+    bought = []
+    if live and tradable(now):
+        rows2 = chase_guard(rows, quote_fn)
+        bought = buy_now(rows2, live, now, n=2, min_conf=0.6)
+        if bought:
+            live.step(now, lambda sym, rng="5d", interval="5m": quote_fn(sym, rng, interval, prepost=True))   # 5분 기다리지 않고 바로 주문
+    book.log("news.jsonl", {"ts": now.isoformat(), "kind": "event", "headline": alert.headline, "picks": [r["symbol"] for r in rows],
+                            "bought": bought, "usage": u2})
+    return {"alert": alert.model_dump(), "bought": bought}

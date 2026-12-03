@@ -756,6 +756,26 @@ def render_ai(cfg, token: str, now: datetime | None = None) -> str:
         n, w = len(sells), sum(t["pnl_pct"] > 0 for t in sells)
         out.append(f"<h2>판 것 · {n}번 중 {w}번 이익</h2><section class='card lst'>{items}</section>")
 
+    # 속보 감시
+    evs, polled = [], None
+    try:
+        with open(os.path.join(folder, "news.jsonl"), encoding="utf-8") as f:
+            evs = [x for x in (json.loads(l) for l in f if l.strip()) if x.get("kind") == "event"]
+    except (FileNotFoundError, ValueError):
+        pass
+    try:
+        with open(os.path.join(folder, "state.json"), encoding="utf-8") as f:
+            polled = json.load(f).get("news_polled")
+    except (FileNotFoundError, ValueError):
+        pass
+    today_ev = [x for x in evs if x["ts"][:10] == datetime.now(ET).strftime("%Y-%m-%d")]
+    items = "".join(f"<div class=it><div class=l><b>{e(x['headline'][:90])}</b>"
+                    f"<div class=s>{datetime.fromisoformat(x['ts']).astimezone(KST):%H:%M} · 후보 {e(', '.join(x.get('picks') or []) or '없음')}</div></div>"
+                    + "<div class=r>" + ("".join("<span class='bd buy'>" + e(b) + "</span> " for b in x.get("bought") or []) or "<span class=bd>안 삼</span>") + "</div></div>"
+                    for x in evs[-5:][::-1])
+    head = f"속보 감시 · {datetime.fromtimestamp(polled, KST):%H:%M} 확인 · 오늘 {len(today_ev)}건" if polled else "속보 감시 · 장 시간에 3분마다"
+    out.append(f"<h2>{head}</h2>" + (f"<section class='card lst'>{items}</section>" if items else ""))
+
     # 최근 추천 (마지막 회차)
     last = next((r for r in book_last(folder) if not r.get("error")), None)
     if last:
@@ -780,7 +800,8 @@ def render_ai(cfg, token: str, now: datetime | None = None) -> str:
                          f"<div class=s>{px} · 목표 ${p['target']:.2f} · 손절 ${p['stop']:.2f}</div>"
                          f"<div class=th2>{e(p.get('thesis', ''))}</div></div><div class=r>{bd}</div></div>")
         when = datetime.fromisoformat(last["ts"]).astimezone(KST)
-        out.append(f"<h2>최근 추천 · {when:%m/%d %H:%M}</h2><section class='card lst'>{''.join(items) or '<div class=it><span class=s>후보 없음</span></div>'}</section>")
+        tag = " · 속보" if str(last.get("note", "")).startswith("[속보]") else ""
+        out.append(f"<h2>최근 추천 · {when:%m/%d %H:%M}{tag}</h2><section class='card lst'>{''.join(items) or '<div class=it><span class=s>후보 없음</span></div>'}</section>")
 
     # 추천 성적
     tr = discover.load_track(folder)
@@ -1205,7 +1226,7 @@ def main() -> int:
     threading.Thread(target=webdata.account_refresher, args=(threading.Event(),), daemon=True).start()
     threading.Thread(target=webdata.book_recorder, args=(threading.Event(),), daemon=True).start()
     from . import discover
-    threading.Thread(target=discover.loop, args=(lambda: config.load("paper"), threading.Event(), 300, lambda: config.load("live")),
+    threading.Thread(target=discover.loop, args=(lambda: config.load("paper"), threading.Event(), 60, lambda: config.load("live")),
                      daemon=True).start()
     from . import signals as sigbook
     threading.Thread(target=sigbook.labeler, args=(STORE, lambda: config.load().modes, config.load, threading.Event()),

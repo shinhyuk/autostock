@@ -1946,6 +1946,8 @@ def test_discover_live_book_places_real_orders_through_trader(tmp_path):
     seq["px"] = 19.4
     for k in range(3):
         fail_live.s["checked"] = 0
+        for o in fail_live.s["orders"]:
+            o["tried"] = 0                                                           # 4분 간격이 지났다고 침
         fail_live.step(now + timedelta(minutes=5 * k), quote)
     assert not fail_live.s["orders"] and not fail_live.s["positions"]
     assert dc.YAHOO_EXCH["NYQ"] == "NYS" and dc.exch_code("GOOD", quote) == "NAS"
@@ -2129,3 +2131,34 @@ def test_trader_failure_reason_shown_on_order(tmp_path):
     q = lambda sym, rng="5d", interval="5m": {"meta": {}, "bars": [(1, 5, 5.01, 4.99, 5, 1)]}
     live.step(datetime(2026, 12, 4, 10, 0, tzinfo=ET), q)
     assert live.s["orders"][0]["err"] == "APBK0918 주문 거절" and live.s["orders"][0]["fails"] == 1
+
+
+def test_news_step_event_buys_fast_and_skips_chased(tmp_path):
+    from autostock import discover as dc
+    cfg = dataclasses.replace(Settings(), data_dir=str(tmp_path), model="claude-haiku-5-5")
+    book = dc.Book(str(tmp_path / "discover"), 1400)
+    calls = []
+    def trader(side, sym, qty, ref):
+        calls.append((side, sym)); return (qty, ref)
+    live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 5, trader)
+    now = datetime(2026, 12, 4, 10, 5, tzinfo=ET)
+    heads = [{"ts": now.timestamp(), "publisher": "Reuters", "title": "White House orders federal agencies to upgrade cyber defenses", "tickers": ["CRWD"]}]
+    alert = dc.Alert(is_event=True, headline=heads[0]["title"], why="정부 보안 지출 확대", symbols=["CRWD", "SMALL", "HOT"], confidence=.8)
+    P = lambda s_, last: dc.Pick(symbol=s_, name=s_, theme="사이버보안", thesis="성명 수혜", buy_below=last, stop=last * .92, target=last * 1.15,
+                                 confidence=.75, horizon_days=7)
+    picks = dc.EventPicks(market_note="m", picks=[P("SMALL", 20.0), P("HOT", 30.0)])
+    t = int(now.timestamp())
+    px = {"SMALL": (20.0, 19.0), "HOT": (30.0, 24.0)}          # (지금, 전일 종가): HOT 은 이미 +25%
+    def quote(sym, rng="5d", interval="5m", prepost=False):
+        last, prev = px.get(sym, (100.0, 100.0))
+        vol = 2_000_000
+        return {"meta": {"chartPreviousClose": prev, "exchangeName": "NMS"}, "bars": [(t - 60, last, last * 1.002, last * .998, last, vol)]}
+    r = dc.news_step(cfg, book, live, now, fetch=lambda qs: heads, screen=lambda h: (alert, {"usd": 0.001}),
+                     ask=lambda c: (picks, {"usd": 0.05, "search": 4}), quote_fn=quote)
+    assert r["bought"] == ["SMALL"] and ("buy", "SMALL") in calls and "SMALL" in live.s["positions"]   # 5분 안 기다리고 바로 체결
+    assert "HOT" not in live.s["positions"] and not any(o["symbol"] == "HOT" for o in live.s["orders"])
+    assert dc.news_step(cfg, book, live, now, fetch=lambda qs: heads, screen=lambda h: (alert, {}), ask=None, quote_fn=quote) is None   # 같은 제목 다시 안 봄
+    quiet = dc.Alert(is_event=False, headline="", why="", symbols=[], confidence=.2)
+    r2 = dc.news_step(cfg, book, live, now, fetch=lambda qs: [{**heads[0], "title": "Stocks mixed as investors await data"}],
+                      screen=lambda h: (quiet, {}), ask=None, quote_fn=quote)
+    assert r2["bought"] == [] and book.s["event_n"] == 1
