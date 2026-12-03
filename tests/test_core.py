@@ -2045,3 +2045,20 @@ def test_regular_only_ignores_ext_toggle(tmp_path):
     assert cf.apply_overrides(s).sessions == ("regular",)
     s2 = dataclasses.replace(s, regular_only=False)
     assert "pre" in cf.apply_overrides(s2).sessions
+
+
+def test_ai_tab_shows_live_holdings_with_prices(tmp_path, monkeypatch):
+    import os
+    from autostock import discover as dc, web, config as cf
+    lc = dataclasses.replace(Settings(), data_dir=str(tmp_path), mode="live", discover_live_krw=1_600_000,
+                             discover_live_per_krw=200_000, discover_live_max=8, usdkrw=1400)
+    assert dc.live_sizing(lc) == (0.125, 8)
+    book = dc.Book(str(tmp_path / "discover_live"), 1400, 1_600_000, 0.125, 8)
+    book.s["positions"]["ABCD"] = {"qty": 10, "entry": 10.0, "stop": 9.0, "target": 13.0, "ts": "2026-12-01T10:00:00-05:00",
+                                   "until": "2027-01-01T00:00:00-05:00", "thesis": "t", "theme": "우주"}
+    book.s["prices"] = {"ABCD": 11.0}; book.save()
+    monkeypatch.setattr(cf, "load", lambda m=None: lc)
+    monkeypatch.setattr(dc, "chart", lambda *a, **k: None)
+    page = web.render_ai(dataclasses.replace(lc, mode="paper"), "t")
+    assert "실계좌 AI 매수 (종목당 약 20만원 · 최대 8종목)" in page and "ABCD" in page and "$10.00 → $11.00" in page
+    assert "+10.0%" in page and "+14,000원" in page and "목표 $13.00" in page

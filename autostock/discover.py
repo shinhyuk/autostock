@@ -34,7 +34,7 @@ PRICE = {"in": 4.0, "out": 20.0, "search": 10.0 / 1000}   # 기록용 비용 어
 
 SYSTEM = """\
 당신은 미국 주식에서 '아직 크게 알려지지 않았지만 앞으로 오를 만한' 종목을 찾는 리서치 담당입니다.
-웹 검색으로 최근 2주 뉴스·공시·발표를 확인하고, 아래 조건을 지켜 후보를 0~5개 고르세요.
+웹 검색으로 최근 2주 뉴스·공시·발표를 확인하고, 아래 조건을 지켜 후보를 5개 고르세요 (정말 근거가 없을 때만 3개까지 줄이고, 약한 근거는 확신도를 낮게).
 
 찾는 방향:
 - 비상장 유명 기업(예: 뉴럴링크, 앤트로픽, 오픈AI, 스페이스X)과 거래·협력·납품하는 상장사, 또는 같은 사업을 하는 작은 상장사
@@ -46,7 +46,7 @@ SYSTEM = """\
 - 미국 거래소(NYSE·NASDAQ·NYSE American) 상장 종목의 티커만. 주가 2달러 이상, 하루 거래대금이 충분한 종목
 - 뒤쫓아 사지 말 것: buy_below 는 지금 가격 이하의 '저점' 가격(최근 지지선·눌림 구간)
 - stop 은 buy_below 보다 낮게, target 은 buy_below 보다 높게. 근거 없는 큰 목표 금지
-- 확실한 후보가 없으면 빈 목록이 낫다. 이미 보유·대기 중인 종목은 다시 추천하지 말 것
+- 이미 보유·대기 중인 종목은 다시 추천하지 말 것
 - 근거(thesis)는 한국어 두세 문장, 어떤 뉴스에 근거했는지 포함"""
 
 
@@ -64,7 +64,7 @@ class Pick(BaseModel):
 
 class Picks(BaseModel):
     market_note: str = Field(description="오늘 시장·테마 한 줄 요약 (한국어)")
-    picks: list[Pick] = Field(description="후보 0~5개")
+    picks: list[Pick] = Field(description="후보 5개 (최소 3개)")
 
 
 # ── 시세 (Yahoo) ───────────────────────────────────────────
@@ -487,7 +487,16 @@ def live_book(live_cfg_fn):
         from .brokers.kis import KISBroker
         from . import webdata
         _live["trader"] = kis_trader(KISBroker(webdata._client(lc, lc.kis_real), lc.kis_real.account_no, lc.kis_real.account_product))
-    return Book(os.path.join(lc.data_dir, "discover_live"), lc.usdkrw, budget, LIVE_FRAC, LIVE_MAX_POS, _live["trader"])
+    return Book(os.path.join(lc.data_dir, "discover_live"), lc.usdkrw, budget, *live_sizing(lc), _live["trader"])
+
+
+def live_sizing(lc) -> tuple[float, int]:
+    """(종목당 비율, 최대 종목 수). DISCOVER_LIVE_PER_KRW 가 있으면 종목당 그 금액, 없으면 예산의 25%·4종목."""
+    budget = getattr(lc, "discover_live_krw", 0) or 0
+    per = getattr(lc, "discover_live_per_krw", 0) or 0
+    if budget > 0 and per > 0:
+        return min(1.0, per / budget), max(1, int(getattr(lc, "discover_live_max", 0) or budget // per))
+    return LIVE_FRAC, LIVE_MAX_POS
 
 
 def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) -> None:

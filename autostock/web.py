@@ -689,6 +689,32 @@ def render_ai(cfg, token: str, now: datetime | None = None) -> str:
                     f"<td class='r {cls(x.get('now'))}'>{x.get('now', 0):+.1f}%</td>{cells}</tr>")
     out.append("<h2>추천별 결과</h2><section class=card><table><tr><th>날짜</th><th>종목</th><th class=r>지금까지</th><th class=r>5일</th><th class=r>20일</th></tr>"
                + ("".join(rows) or "<tr><td colspan=5 class=note>아직 없음</td></tr>") + "</table></section>")
+    lc = config.load("live")
+    if getattr(lc, "discover_live_krw", 0) > 0:          # 실계좌 장부: 산 것 현황과 지금 가격
+        frac, mx = discover.live_sizing(lc)
+        lb = discover.Book(os.path.join(lc.data_dir, "discover_live"), lc.usdkrw, lc.discover_live_krw, frac, mx)
+        ls = lb.summary()
+        fx_ = lc.usdkrw
+        rows, tot_pl = "", 0.0
+        for s_, p in ls["positions"].items():
+            cur = ls["prices"].get(s_, p["entry"]); pl = (cur - p["entry"]) * p["qty"]; tot_pl += pl
+            days = (now - datetime.fromisoformat(p["ts"]).astimezone(KST)).days
+            rows += (f"<tr><td><b>{e(s_)}</b><div class=mutt style='font-size:12px'>{e(p.get('theme', ''))} · {days}일째</div></td>"
+                     f"<td class=r>{p['qty']}주<br><span class=mutt>${p['entry']:.2f} → ${cur:.2f}</span></td>"
+                     f"<td class='r {cls(pl)}'>{(cur / p['entry'] - 1) * 100:+.1f}%<br>{pl * fx_:+,.0f}원</td>"
+                     f"<td class=r style='font-size:12.5px'>목표 ${p['target']:.2f}<br>손절 ${p['stop']:.2f}</td></tr>")
+        sells = "".join(f"<tr><td>{e(t['ts'][5:10])}</td><td><b>{e(t['symbol'])}</b></td><td class=r>${t['entry']:.2f} → ${t['price']:.2f}</td>"
+                        f"<td class='r {cls(t['pnl_pct'])}'>{t['pnl_pct']:+.1f}%</td><td>{e(t['why'])}</td></tr>" for t in ls["sells"])
+        waits = " · ".join(f"{e(o['symbol'])} ${o['buy_below']:.2f} 이하" for o in ls["orders"]) or "없음"
+        out.insert(0, f"<h2>실계좌 AI 매수 (종목당 약 {frac * lc.discover_live_krw / 1e4:,.0f}만원 · 최대 {mx}종목)</h2><section class=card>"
+                      f"<div class=big2><b class={cls(ls['ret_pct'])}>{ls['ret_pct']:+.2f}%</b> <span class=sub>보유 평가 {tot_pl * fx_:+,.0f}원</span></div>"
+                      f"<div class=sub>보유 {len(ls['positions'])}종목 · 끝난 매매 {ls['n']}번 중 {ls['wins']}번 이익 · 매수 대기 {len(ls['orders'])}개</div>"
+                      + (f"<table><tr><th>종목</th><th class=r>수량 · 매수가 → 지금</th><th class=r>손익</th><th class=r>목표·손절</th></tr>{rows}</table>"
+                         if rows else "<div class=note>아직 산 종목 없음 (저점 가격에 오면 삼)</div>")
+                      + (f"<h3>끝난 매매</h3><table>{sells}</table>" if sells else "")
+                      + f"<div class=note>매수 대기: {waits}</div>"
+                      "<div class=note>AI 추천 중 시세 검사를 통과한 종목을 제시한 저점 가격에 오면 실제로 삽니다. 정규장에서만, 이 장부가 산 종목만 팝니다. "
+                      "가격은 5분마다 갱신.</div></section>")
     lt = None
     try:
         with open(os.path.join(folder, "long_track.json"), encoding="utf-8") as f:
