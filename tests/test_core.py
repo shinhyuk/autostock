@@ -2148,7 +2148,7 @@ def test_news_step_event_buys_fast_and_skips_chased(tmp_path):
                                  confidence=.75, horizon_days=7)
     picks = dc.EventPicks(market_note="m", picks=[P("SMALL", 20.0), P("HOT", 30.0)])
     t = int(now.timestamp())
-    px = {"SMALL": (20.0, 19.0), "HOT": (30.0, 24.0)}          # (지금, 전일 종가): HOT 은 이미 +25%
+    px = {"SMALL": (20.0, 19.0), "HOT": (30.0, 22.0)}          # (지금, 전일 종가): HOT 은 이미 +36%
     def quote(sym, rng="5d", interval="5m", prepost=False):
         last, prev = px.get(sym, (100.0, 100.0))
         vol = 2_000_000
@@ -2216,3 +2216,33 @@ def test_force_one_buys_anything_recent_with_price(tmp_path):
     o = live.s["orders"][0]
     assert (o["stop"], o["target"]) == (9.0, 11.5)                            # 손절이 지금가 위라 -10% / +15% 로 다시 잡음
     assert dc.force_one(str(folder), live, now, q) == ["OK2"]                 # 이미 건 종목은 빼고 다음 것
+
+
+def test_rule_plan_trailing_stop_and_risk_sizing(tmp_path):
+    from autostock import discover as dc
+    p = dc.rule_plan(10.0, 0.06)                                  # ATR 6% → 첫 손절 18% · 금액 1배
+    assert p["stop"] == 8.2 and abs(p["size_mult"] - 1.0) < 1e-9 and p["atr"] == 0.6
+    assert dc.rule_plan(10.0, 0.02)["stop_pct"] == dc.STOP_MIN and dc.rule_plan(10.0, 0.02)["size_mult"] == 1.5   # 조용한 종목: 손절 8%, 금액 1.5배
+    assert dc.rule_plan(10.0, 0.15)["stop_pct"] == dc.STOP_MAX and dc.rule_plan(10.0, 0.15)["size_mult"] == 0.72  # 거친 종목: 손절 25%, 금액 0.72배
+    calls = []
+    def trader(side, sym, qty, ref):
+        calls.append((side, qty, ref)); return (qty, ref)
+    live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 5, trader, rules=True, atr_fn=lambda s_: 0.05)
+    live.s["orders"].append({"symbol": "AAA", "buy_below": 10.3, "stop": 9.9, "target": 10.8, "horizon_days": 5, "ts": "x",
+                             "expires": "2099-01-01T00:00:00+00:00", "thesis": "t", "theme": "t", "confidence": .8})
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=ET); t0 = int(now.timestamp())
+    seq = [(t0, 10.0, 10.05, 9.95, 10.0)]
+    q = lambda sym, rng="5d", interval="5m", prepost=False: {"meta": {}, "bars": [(t, o, h, l, c, 1) for t, o, h, l, c in seq]}
+    live.step(now, q)
+    pos = live.s["positions"]["AAA"]
+    budget = 1_000_000 / 1400 * 0.2 * (0.18 / 0.15)                 # ATR 5% → 손절 15% → 금액 1.2배
+    assert calls[0][1] == int(budget / 10.0) and pos["plan"] == "trail" and pos["stop"] == 8.5 and pos["target"] == 10.8
+    seq[:] = [(t0 + 600, 12, 13.0, 11.9, 12.8)]                     # Claude 목표(10.8)를 넘어도 팔지 않고, 손절선만 올라감
+    live.step(now + timedelta(minutes=10), q)
+    pos = live.s["positions"]["AAA"]
+    assert pos["high"] == 12.8 and pos["stop"] == round(12.8 - 4 * 0.5, 4)
+    seq[:] = [(t0 + 1200, 11.0, 11.0, 10.6, 10.7)]                  # 손절선(10.8) 아래 → 추적 매도, 이익
+    live.step(now + timedelta(minutes=20), q)
+    assert not live.s["positions"] and calls[-1][0] == "sell"
+    tr = [json.loads(x) for x in open(live.p("trades.jsonl"))]
+    assert tr[-1]["why"] == "추적 매도" and tr[-1]["pnl_pct"] > 0

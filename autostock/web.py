@@ -681,7 +681,7 @@ details.more>summary{list-style:none;cursor:pointer;font-size:13px;color:var(--m
 .th2{font-size:12.5px;color:var(--mut);margin-top:2px;white-space:normal}
 """
 
-FIRST = {"목표 도달": ("win", "목표 ✓"), "손절": ("loss", "손절"), "보유 기간 끝": ("", "기간 끝")}
+FIRST = {"목표 도달": ("win", "목표 ✓"), "손절": ("loss", "손절"), "보유 기간 끝": ("", "기간 끝"), "추적 매도": ("win", "추적 매도")}
 
 
 def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me") -> str:
@@ -729,14 +729,18 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me") ->
     cards = []
     for s_, p in sorted(st["positions"].items(), key=lambda kv: kv[1]["ts"]):
         cur = prices.get(s_, p["entry"]); r = (cur / p["entry"] - 1) * 100; pl = (cur - p["entry"]) * p["qty"] * fx
-        lo, hi = p["stop"], p["target"]
+        trail = p.get("plan") == "trail"
+        lo = p.get("stop0", p["stop"]) if trail else p["stop"]
+        hi = max(p["target"], p.get("high", 0) * 1.05, cur * 1.05) if trail else p["target"]
         pos_ = lambda v: max(0.0, min(100.0, (v - lo) / (hi - lo) * 100)) if hi > lo else 50.0
         until = datetime.fromisoformat(p["until"]).astimezone(KST)
         cards.append(f"<section class='card hold'><div class=top><div><span class=sym>{e(s_)}</span> <span class=th>{e(p.get('theme', ''))}</span></div>"
                      f"<div class=pl><b class={cls(r)}>{r:+.1f}%</b><div class={cls(pl)}>{won(pl)}</div></div></div>"
                      f"<div class=px>{p['qty']}주 · 산 값 <b>${p['entry']:.2f}</b> → 지금 <b>${cur:.2f}</b></div>"
                      f"<div class=bar><u style='left:{pos_(p['entry']):.1f}%'></u><i style='left:calc({pos_(cur):.1f}% - 1px)'></i></div>"
-                     f"<div class=bar-l><span>손절 ${lo:.2f}</span><span>{until:%m/%d}까지</span><span>목표 ${hi:.2f}</span></div></section>")
+                     + (f"<div class=bar-l><span>손절선 <b>${p['stop']:.2f}</b>{' ↑' if p['stop'] > lo else ''}</span><span>최고 ${p.get('high', p['entry']):.2f}</span>"
+                        f"<span>참고 ${p['target']:.2f}</span></div>" if trail else
+                        f"<div class=bar-l><span>손절 ${lo:.2f}</span><span>{until:%m/%d}까지</span><span>목표 ${hi:.2f}</span></div>") + "</section>")
     out.append("<h2>보유</h2>" + ("".join(cards) or "<section class='card lst'><div class=it><span class=s>없음</span></div></section>"))
 
     # 주문 중

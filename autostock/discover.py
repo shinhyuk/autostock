@@ -162,12 +162,39 @@ def ask_claude(model: str, context: str, client=None, system: str = SYSTEM, fmt=
 
 
 # ── 가상 포트폴리오 ────────────────────────────────────────
+# ── 데이터로 정한 매수·매도 규칙 (research/exits.py: 미국 243종목 10년, 이벤트 4,504건) ──
+#   목표가에서 파는 것보다 '최고가에서 4×ATR 내려오면 파는 추적 손절'이 가장 많이 벌었다 (거래당 +5.2% vs 목표 +8% 고정 ≈0%).
+#   첫 손절은 3×ATR (2×ATR 보다 나음), 최대 60거래일(약 84일) 보유. 같은 위험(손절까지 잃는 돈) 기준으로 금액을 조절.
+RULE_K, RULE_S0, RULE_DAYS = 4.0, 3.0, 84
+STOP_MIN, STOP_MAX, RISK_REF = 0.08, 0.25, 0.18
+
+
+def atr_pct(sym: str, quote_fn=None) -> float | None:
+    """최근 14거래일 평균 하루 변동폭(ATR) ÷ 지금가."""
+    d = (quote_fn or chart)(sym, "3mo", "1d")
+    b = (d or {}).get("bars") or []
+    if len(b) < 16:
+        return None
+    tr = [max(b[j][2], b[j - 1][4]) - min(b[j][3], b[j - 1][4]) for j in range(len(b) - 14, len(b))]
+    return sum(tr) / 14 / b[-1][4] if b[-1][4] else None
+
+
+def rule_plan(entry: float, a: float | None) -> dict:
+    """산 값과 ATR(비율)로 첫 손절·추적 폭·금액 배수를 정한다."""
+    a = a if a and a > 0 else 0.06                    # 모르면 이벤트 종목 중간값(약 6%)
+    sp = min(max(RULE_S0 * a, STOP_MIN), STOP_MAX)
+    return {"stop": round(entry * (1 - sp), 4), "stop_pct": sp, "atr": round(a * entry, 4),
+            "size_mult": min(max(RISK_REF / sp, 0.5), 1.5)}
+
+
 class Book:
     def __init__(self, folder: str, usdkrw: float = 1400.0, start_krw: float = START_KRW, frac: float = POS_FRAC,
-                 max_pos: int = MAX_POS, trader=None):
-        """trader(side, symbol, qty, ref_price) → (체결 수량, 체결가) 또는 None. 없으면 가상 체결."""
+                 max_pos: int = MAX_POS, trader=None, rules: bool = False, atr_fn=None):
+        """trader(side, symbol, qty, ref_price) → (체결 수량, 체결가) 또는 None. 없으면 가상 체결.
+        rules=True 면 Claude 가 적은 손절·목표 대신 데이터로 정한 규칙(ATR 첫 손절·추적 손절·60거래일·같은 위험 금액)을 쓴다."""
         self.dir = folder
-        self.frac, self.max_pos, self.trader = frac, max_pos, trader
+        self.frac, self.max_pos, self.trader, self.rules = frac, max_pos, trader, rules
+        self.atr_fn = atr_fn or atr_pct
         self.lock = threading.Lock()
         os.makedirs(folder, exist_ok=True)
         try:
@@ -238,9 +265,14 @@ class Book:
             pos = self.s["positions"].get(sym)
             if pos:
                 why, px = None, None
-                if lo <= pos["stop"]: why, px = "손절", pos["stop"]
-                elif hi >= pos["target"]: why, px = "목표 도달", pos["target"]
+                trail = pos.get("plan") == "trail"
+                if lo <= pos["stop"]:
+                    why, px = ("추적 매도" if trail and pos["stop"] > pos["entry"] else "손절"), min(pos["stop"], new[0][1])
+                elif not trail and hi >= pos["target"]: why, px = "목표 도달", pos["target"]
                 elif now >= datetime.fromisoformat(pos["until"]): why, px = "보유 기간 끝", last
+                if trail and not why:                         # 최고 종가에서 4×ATR 아래로 손절선을 끌어올림 (내리지는 않음)
+                    pos["high"] = max(pos.get("high", pos["entry"]), max(b[4] for b in new))
+                    pos["stop"] = round(max(pos["stop"], pos["high"] - RULE_K * pos["atr"]), 4)
                 if why and self.trader:                       # 실계좌: 실제로 팔고 체결가로 기록 (안 팔리면 다음에 다시)
                     got = self.trader("sell", sym, pos["qty"], last)
                     if not got:
@@ -261,14 +293,16 @@ class Book:
                 if lo <= o["buy_below"] and len(self.s["positions"]) < self.max_pos and sym not in self.s["positions"]:
                     eq = self.equity(prices)
                     entry = o["buy_below"]
-                    qty = int(min(eq * self.frac, self.s["cash"]) / entry)
+                    plan = rule_plan(last, self.atr_fn(sym)) if self.rules else None
+                    amount = min(eq * self.frac * (plan["size_mult"] if plan else 1.0), self.s["cash"])
+                    qty = int(amount / entry)
                     if qty >= 1 and self.trader:              # 실계좌: 지금가 근처 지정가로 실제 매수 (저점 아래로 내려온 뒤라 지금가 ≤ 대략 저점)
                         if last > entry * 1.01:
                             continue                          # 이미 저점 위로 반등 → 다음 기회까지 대기 주문 유지
                         if time.time() - o.get("tried", 0) < 240:
                             continue                          # 실패 뒤 다시 시도는 4분 간격
                         o["tried"] = time.time()
-                        got = self.trader("buy", sym, int(min(eq * self.frac, self.s["cash"]) / last), last)
+                        got = self.trader("buy", sym, int(amount / last), last)
                         qty, entry = got if got else (0, entry)
                         if not qty:
                             o["fails"] = o.get("fails", 0) + 1
@@ -280,9 +314,14 @@ class Book:
                             continue
                     if qty >= 1:
                         self.s["cash"] -= qty * entry
-                        self.s["positions"][sym] = {"qty": qty, "entry": entry, "stop": o["stop"], "target": o["target"],
-                                                    "ts": now.isoformat(), "until": (now + timedelta(days=o["horizon_days"])).isoformat(),
-                                                    "thesis": o["thesis"], "theme": o["theme"]}
+                        pos = {"qty": qty, "entry": entry, "stop": o["stop"], "target": o["target"],
+                               "ts": now.isoformat(), "until": (now + timedelta(days=o["horizon_days"])).isoformat(),
+                               "thesis": o["thesis"], "theme": o["theme"]}
+                        if plan:                              # 실제 산 값으로 다시 계산
+                            pl = rule_plan(entry, plan["atr"] / last if last else None)
+                            pos.update(plan="trail", stop=pl["stop"], stop0=pl["stop"], atr=pl["atr"], high=entry,
+                                       until=(now + timedelta(days=RULE_DAYS)).isoformat())
+                        self.s["positions"][sym] = pos
                         self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "buy", "symbol": sym, "qty": qty, "price": entry})
                     self.s["orders"].remove(o)
         self.s["orders"] = [o for o in self.s["orders"] if datetime.fromisoformat(o["expires"]) > now]
@@ -653,7 +692,7 @@ def live_book(live_cfg_fn):
         from .brokers.kis import KISBroker
         from . import webdata
         _live["trader"] = kis_trader(KISBroker(webdata._client(lc, lc.kis_real), lc.kis_real.account_no, lc.kis_real.account_product))
-    return Book(os.path.join(lc.data_dir, "discover_live"), lc.usdkrw, budget, *live_sizing(lc), _live["trader"])
+    return Book(os.path.join(lc.data_dir, "discover_live"), lc.usdkrw, budget, *live_sizing(lc), _live["trader"], rules=True)
 
 
 def live_sizing(lc) -> tuple[float, int]:
@@ -834,7 +873,7 @@ NEWS_QUERIES = ("stock market news today", "White House statement stocks", "cybe
 NEWS_EVERY = 180                 # 초
 NEWS_PER_POLL = 4                # 한 번에 훑는 검색어 수 (돌아가며)
 EVENT_MAX_PER_DAY = 6
-CHASE_MAX = 0.15                 # 전일 종가보다 이미 15% 넘게 오른 종목은 뒤쫓지 않음
+CHASE_MAX = 0.25                 # 전일 종가보다 이미 25% 넘게 오른 종목은 뒤쫓지 않음 (exits.py: +25%↑ 다음 날 진입은 평균 +0.2%)
 
 ALERT_SYSTEM = """\
 당신은 미국 주식 속보 감시 담당입니다. 방금 나온 뉴스 제목 목록을 보고, 미국 상장 종목을 몇 시간~며칠 동안 크게 움직일
