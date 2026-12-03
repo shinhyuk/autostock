@@ -684,7 +684,7 @@ details.more>summary{list-style:none;cursor:pointer;font-size:13px;color:var(--m
 FIRST = {"목표 도달": ("win", "목표 ✓"), "손절": ("loss", "손절"), "보유 기간 끝": ("", "기간 끝")}
 
 
-def render_ai(cfg, token: str, now: datetime | None = None) -> str:
+def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me") -> str:
     """메인 화면: 계좌 · 보유(산 값 → 지금 → 목표·손절) · 주문 중 · 판 것 · 최근 추천 · 추천 성적 · 장기 후보. 설명 글은 최소."""
     from . import discover
     e = html.escape
@@ -694,7 +694,7 @@ def render_ai(cfg, token: str, now: datetime | None = None) -> str:
     fx = lc.usdkrw
     cls = lambda v: "up" if (v or 0) > 0 else "dn" if (v or 0) < 0 else "mut"
     won = lambda v: f"{v:+,.0f}원"
-    out = []
+    out, pk = [], []                                  # out = 내 현황, pk = AI 추천
 
     # 실계좌 AI 장부
     lb = None
@@ -752,9 +752,11 @@ def render_ai(cfg, token: str, now: datetime | None = None) -> str:
                         f"<div class=s>${t['entry']:.2f} → ${t['price']:.2f}</div></div>"
                         f"<div class=r><span class='bd {FIRST.get(t['why'], ('', ''))[0]}'>{FIRST.get(t['why'], ('', e(t['why'])))[1]}</span>"
                         f"<div class={cls(t['pnl_pct'])}><b>{t['pnl_pct']:+.1f}%</b> · {won((t['price'] - t['entry']) * t['qty'] * fx)}</div></div></div>"
-                        for t in sells[-15:][::-1])
+                        for t in sells[::-1])
         n, w = len(sells), sum(t["pnl_pct"] > 0 for t in sells)
-        out.append(f"<h2>판 것 · {n}번 중 {w}번 이익</h2><section class='card lst'>{items}</section>")
+        out.append(f"<h2>지난 매매 · {n}번 중 {w}번 이익 · <span class={cls(real_pl)}>{won(real_pl * fx)}</span></h2><section class='card lst'>{items}</section>")
+    elif lb:
+        out.append("<h2>지난 매매</h2><section class='card lst'><div class=it><span class=s>아직 없음</span></div></section>")
 
     # 속보 감시
     evs, polled = [], None
@@ -774,7 +776,7 @@ def render_ai(cfg, token: str, now: datetime | None = None) -> str:
                     + "<div class=r>" + ("".join("<span class='bd buy'>" + e(b) + "</span> " for b in x.get("bought") or []) or "<span class=bd>안 삼</span>") + "</div></div>"
                     for x in evs[-5:][::-1])
     head = f"속보 감시 · {datetime.fromtimestamp(polled, KST):%H:%M} 확인 · 오늘 {len(today_ev)}건" if polled else "속보 감시 · 장 시간에 3분마다"
-    out.append(f"<h2>{head}</h2>" + (f"<section class='card lst'>{items}</section>" if items else ""))
+    pk.append(f"<h2>{head}</h2>" + (f"<section class='card lst'>{items}</section>" if items else ""))
 
     # 최근 추천 (마지막 회차)
     last = next((r for r in book_last(folder) if not r.get("error")), None)
@@ -801,14 +803,14 @@ def render_ai(cfg, token: str, now: datetime | None = None) -> str:
                          f"<div class=th2>{e(p.get('thesis', ''))}</div></div><div class=r>{bd}</div></div>")
         when = datetime.fromisoformat(last["ts"]).astimezone(KST)
         tag = " · 속보" if str(last.get("note", "")).startswith("[속보]") else ""
-        out.append(f"<h2>최근 추천 · {when:%m/%d %H:%M}{tag}</h2><section class='card lst'>{''.join(items) or '<div class=it><span class=s>후보 없음</span></div>'}</section>")
+        pk.append(f"<h2>최근 추천 · {when:%m/%d %H:%M}{tag}</h2><section class='card lst'>{''.join(items) or '<div class=it><span class=s>후보 없음</span></div>'}</section>")
 
     # 추천 성적
     tr = discover.load_track(folder)
     if tr and tr["summary"].get("n"):
         sm = tr["summary"]
         cell = lambda t: "–" if not t or t[0] is None else f"{t[0]:.0f}%"
-        out.append(f"<h2>추천 성적 · {sm['n']}개</h2><section class=card><div class=score>"
+        pk.append(f"<h2>추천 성적 · {sm['n']}개</h2><section class=card><div class=score>"
                    f"<div><div class=k>1일 QQQ↑</div><div class=v>{cell(sm.get('beat1'))}</div></div>"
                    f"<div><div class=k>5일 QQQ↑</div><div class=v>{cell(sm.get('beat5'))}</div></div>"
                    f"<div><div class=k>20일 QQQ↑</div><div class=v>{cell(sm.get('beat20'))}</div></div>"
@@ -817,7 +819,7 @@ def render_ai(cfg, token: str, now: datetime | None = None) -> str:
                        f"<div class=r><span class='bd {'win' if x.get('first') == '목표 먼저' else 'loss' if x.get('first') == '손절 먼저' else ''}'>"
                        f"{'목표 ✓' if x.get('first') == '목표 먼저' else '손절' if x.get('first') == '손절 먼저' else '진행'}</span> "
                        f"<b class={cls(x.get('now'))}>{x.get('now', 0):+.1f}%</b></div></div>" for x in tr["picks"][:30])
-        out.append(f"<details class=more><summary>추천별 결과 ▾</summary><section class='card lst'>{rows}</section></details>")
+        pk.append(f"<details class=more><summary>추천별 결과 ▾</summary><section class='card lst'>{rows}</section></details>")
 
     # 장기 후보
     try:
@@ -832,15 +834,18 @@ def render_ai(cfg, token: str, now: datetime | None = None) -> str:
                        f"<div class=it><div class=l><b>{e(x['symbol'])}</b> <span class=s>{e(x.get('theme') or '')}</span>"
                        f"<div class=th2>{e(x.get('thesis') or '')}</div></div><div class=r><span class=bd>새로</span></div></div>"
                        for x in lt["picks"][:15])
-        out.append(f"<details class=more><summary>장기 후보 (1~5년) ▾</summary><section class='card lst'>{rows}</section></details>")
+        pk.append(f"<details class=more><summary>장기 후보 (1~5년) ▾</summary><section class='card lst'>{rows}</section></details>")
 
     usd, n = discover.month_cost(folder, cfg.model)
-    out.append(f"<div class=note style='text-align:center;margin-top:20px'>Claude 사용료 이번 달 약 ${usd:.2f} ({usd * fx:,.0f}원) · {n}회</div>")
+    pk.append(f"<div class=note style='text-align:center;margin-top:20px'>Claude 사용료 이번 달 약 ${usd:.2f} ({usd * fx:,.0f}원) · {n}회</div>")
+    view = "picks" if view == "picks" else "me"
+    nav = "".join(f"<a{' class=on' if v == view else ''} href='/?k={e(token)}&view={v}'>{t}</a>" for v, t in (("me", "내 현황"), ("picks", "AI 추천")))
+    nxt = discover.next_run_kst(now.astimezone(ET))
     return ("<!doctype html><html lang=ko><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
             "<meta http-equiv=refresh content=120><meta name=referrer content=no-referrer><title>AI 투자</title>"
             f"<style>{CSS}{AI_CSS}</style><main><header><h1>AI 투자</h1><span class=pill>{now:%m/%d %H:%M}"
-            + (f" · 다음 추천 {nxt:%H:%M}" if (nxt := discover.next_run_kst(now.astimezone(ET))) else "") + "</span></header>"
-            + "".join(out) + "</main>")
+            + (f" · 다음 추천 {nxt:%H:%M}" if nxt else "") + "</span></header>"
+            + f"<nav>{nav}</nav>" + "".join(out if view == "me" else pk) + "</main>")
 
 
 def book_last(folder: str, n: int = 5) -> list[dict]:
@@ -1117,8 +1122,8 @@ def make_handler(token: str):
             if mode not in MODES and mode not in ("ext", "board", "ai"):
                 mode = cfg.mode
             cfg = config.load("paper" if mode in ("ext", "board", "ai") else mode)   # 탭마다 그 모드의 자금·종목 설정으로 보여준다
-            if mode == "ai" or (u.path == "/" and mode == "live"):   # 메인 화면 하나 (실계좌 탭도 같은 화면)
-                self._send(render_ai(cfg, token).encode(), "text/html; charset=utf-8")
+            if u.path == "/":                              # 어떤 주소(예전 mode=paper 등)로 와도 새 화면: 내 현황 / AI 추천
+                self._send(render_ai(config.load("paper"), token, view=q.get("view", ["me"])[0]).encode(), "text/html; charset=utf-8")
                 return
             if mode == "board":
                 if u.path == "/data":

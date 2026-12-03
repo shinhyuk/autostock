@@ -1894,7 +1894,7 @@ def test_discover_filters_picks_and_paper_trades(tmp_path):
     old = dmod.chart; dmod.chart = quote
     try:
         os.rename(tmp_path / "d", tmp_path / "discover")
-        page = web.render_ai(cfg, "t")
+        page = web.render_ai(cfg, "t", view="picks")
     finally:
         dmod.chart = old
     assert "AI 투자" in page and "최근 추천" in page and "GOOD" in page and "TINY" in page and "$2 미만" in page
@@ -1978,7 +1978,7 @@ def test_discover_track_scores_recommendations(tmp_path):
     assert by["WIN"]["r5"] == pytest.approx((12.0 / 10 - 1) * 100) and by["WIN"]["x5"] > 0 and by["LOSE"]["x5"] < 0
     assert by["LOSE"]["dip_hit"] and tuple(res["summary"]["beat5"]) == (50.0, 2) and tuple(res["summary"]["target_first"]) == (50.0, 2)
     cfg = dataclasses.replace(Settings(), data_dir=str(tmp_path))
-    page = web.render_ai(cfg, "t")
+    page = web.render_ai(cfg, "t", view="picks")
     assert "추천 성적 · 2개" in page and "목표 ✓" in page and "손절" in page and "5일 QQQ↑" in page and "50%" in page
 
 
@@ -2009,7 +2009,7 @@ def test_discover_long_term_picks_tracked(tmp_path):
     assert dc.due_long(datetime(2026, 11, 30, 12, 40, tzinfo=ET), "") == "2026-11-30"
     assert dc.due_long(datetime(2026, 11, 30, 12, 40, tzinfo=ET), "2026-11-30") == ""
     cfg = dataclasses.replace(Settings(), data_dir=str(tmp_path))
-    page = web.render_ai(cfg, "t")
+    page = web.render_ai(cfg, "t", view="picks")
     assert "장기 후보 (1~5년)" in page and "LEAD" in page
 
 
@@ -2188,3 +2188,14 @@ def test_discover_buy_now_setting_buys_one_once(tmp_path, monkeypatch):
     live.s["positions"]["OLD"] = {"qty": 1, "entry": 1, "stop": .5, "target": 2, "ts": now.isoformat(), "until": now.isoformat(), "thesis": "", "theme": ""}
     assert dc.seed_from_recent(str(folder), live, now, q) == []                        # 보유가 있으면 자동 채우기는 안 함
     assert dc.seed_from_recent(str(folder), live, now, q, n=1, require_empty=False) == ["AAA"]   # 요청한 1개는 삼
+
+
+def test_every_page_address_opens_new_screen_with_two_tabs(tmp_path, monkeypatch):
+    from autostock import web
+    cfg = dataclasses.replace(Settings(), data_dir=str(tmp_path))
+    me = web.render_ai(cfg, "t")
+    assert "내 현황" in me and "AI 추천" in me and "view=picks" in me and "<h2>보유</h2>" in me and "최근 추천" not in me
+    pk = web.render_ai(cfg, "t", view="picks")
+    assert "속보 감시" in pk and "<h2>보유</h2>" not in pk
+    src = open(web.__file__, encoding="utf-8").read()
+    assert 'if u.path == "/":' in src and "render_ai(config.load(\"paper\"), token, view=" in src
