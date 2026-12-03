@@ -94,6 +94,7 @@ class Settings:
     discover_live_per_krw: float = 0.0  # AI 발굴 실계좌 종목당 금액(원). 0이면 예산의 25%
     discover_live_max: int = 0          # AI 발굴 실계좌 최대 종목 수. 0이면 예산 ÷ 종목당 금액
     discover_live_krw: float = 0.0      # AI 발굴 실계좌 예산(원). 0=끔 (autostock/discover.py)
+    engine_off: bool = False            # True 면 이 모드의 SOXL/SOXS 매매 엔진을 돌리지 않음 (보유 중이면 청산만 관리)
     start_krw: float = 0.0              # 실계좌에 넣은 돈(원). 있으면 '입금 대비 손익'을 보여줌
     regular_only: bool = False          # True 면 정규장만 (페이지의 시간외 켜기를 무시)
     recent_size_n: int = 0              # 최근 n 번 거래 승률로 금액 조절 (<40% 25%, 40~55% 절반, 55%↑ 전액). 0=끔 (research/probsize.py)
@@ -236,6 +237,7 @@ def _build(mode: str, modes: tuple[str, ...]) -> Settings:
         recent_size_n=_i("RECENT_SIZE_N", 0),
         regular_only=_s("REGULAR_ONLY", "false").lower() in ("true", "1", "yes"),
         start_krw=_f("START_KRW", 0.0),
+        engine_off=_s("ENGINE_OFF", "false").lower() in ("true", "1", "yes"),
         discover_live_krw=_f("DISCOVER_LIVE_KRW", 0.0),
         discover_live_per_krw=_f("DISCOVER_LIVE_PER_KRW", 0.0),
         discover_live_max=_i("DISCOVER_LIVE_MAX", 0),

@@ -151,7 +151,7 @@ def _next_open(cfg, now: datetime) -> str:
 
 def _nav(token: str, mode: str, running) -> str:
     e = html.escape
-    tabs = [("board", "차트")] + [(m, name + (" ●" if m in running else "")) for m, name in MODES.items()] + [("ext", "시간외"), ("ai", "AI 발굴")]
+    tabs = [("ai", "AI 발굴")] + [(m, name) for m, name in MODES.items() if m in running]   # 차트·시간외·안 쓰는 모드 탭은 숨김
     return "".join(f"<a{' class=on' if m == mode else ''} href='/?k={e(token)}&mode={m}'>{e(n)}</a>" for m, n in tabs)
 
 
@@ -678,8 +678,8 @@ def render_ai(cfg, token: str, now: datetime | None = None) -> str:
            "<tr><td>평균 수익</td>" + "".join(f"<td class='r {cls(sm.get(f'avg{h}'))}'>{sm.get(f'avg{h}', 0):+.1f}%</td>" if sm.get(f"up{h}", (None, 0))[1] else "<td class=r>–</td>"
                                        for h in discover.HORIZONS) + "</tr></table>"
            f"<div class=sub>목표가에 먼저 닿음: {pct(sm.get('target_first'))} · 제시한 저점 가격까지 내려온 적 있음: {pct(sm.get('dip_hit'))}</div>"
-           "<div class=note>하루 3번(미국 동부 08:45·11:30·15:00) Claude 가 웹 검색으로 아직 덜 알려진 종목을 추천합니다. 실제로 사지 않고, "
-           "추천 때 가격을 기준으로 그 뒤 1·5·20·60 거래일 수익과 나스닥 대비 성적, 목표·손절 중 먼저 닿은 쪽을 한 시간마다 다시 채점해 기록합니다.</div></section>"]
+           "<div class=note>하루 4번(한국시간 21:30 프리마켓 · 00:30 · 03:30 정규장 · 06:30 애프터마켓, 서머타임 땐 1시간 빠름) Claude 가 웹 검색으로 "
+           "아직 덜 알려진 종목을 5개씩 추천합니다. 이 성적표는 추천 전체를 채점합니다 — 추천 때 가격을 기준으로 그 뒤 1·5·20·60 거래일 수익과 나스닥 대비 성적, 목표·손절 중 먼저 닿은 쪽을 한 시간마다 다시 채점해 기록합니다.</div></section>"]
     rows = []
     for x in tr["picks"][:40]:
         cells = "".join(f"<td class='r {cls(x.get(f'r{h}'))}'>{x[f'r{h}']:+.1f}%</td>" if f"r{h}" in x else "<td class=r>–</td>" for h in (5, 20))
@@ -713,8 +713,8 @@ def render_ai(cfg, token: str, now: datetime | None = None) -> str:
                          if rows else "<div class=note>아직 산 종목 없음 (저점 가격에 오면 삼)</div>")
                       + (f"<h3>끝난 매매</h3><table>{sells}</table>" if sells else "")
                       + f"<div class=note>매수 대기: {waits}</div>"
-                      "<div class=note>AI 추천 중 시세 검사를 통과한 종목을 제시한 저점 가격에 오면 실제로 삽니다. 정규장에서만, 이 장부가 산 종목만 팝니다. "
-                      "가격은 5분마다 갱신.</div></section>")
+                      "<div class=note>회차마다 추천 5개 중 확신도 높은 순으로 최대 2개를 <b>바로</b> 삽니다 (추천 때 가격 +1% 이하 지정가, 프리·정규·애프터마켓). "
+                      "다음 회차까지 안 사지면 취소. 손절·목표·보유 기간에 팝니다 (시간외 포함). 이 장부가 산 종목만 팝니다. 가격은 5분마다 갱신.</div></section>")
     lt = None
     try:
         with open(os.path.join(folder, "long_track.json"), encoding="utf-8") as f:
@@ -1020,7 +1020,7 @@ def make_handler(token: str):
                 return
             load_dotenv(override=True)   # 실행 중에 .env 가 바뀌어도 최신 설정으로 보여준다
             cfg = config.load()
-            mode = q.get("mode", [cfg.mode])[0]
+            mode = q.get("mode", ["ai"])[0]               # 첫 화면은 AI 발굴
             if mode not in MODES and mode not in ("ext", "board", "ai"):
                 mode = cfg.mode
             cfg = config.load("paper" if mode in ("ext", "board", "ai") else mode)   # 탭마다 그 모드의 자금·종목 설정으로 보여준다

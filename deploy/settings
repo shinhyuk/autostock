@@ -1,7 +1,8 @@
 # 서버 운영 설정. 이 파일이 바뀌면 서버가 5분 안에 .env 에 반영하고 봇을 재시작한다.
 # (포지션 보유 중이면 청산될 때까지 미룸. 비밀 값은 여기에 적지 않는다.)
 # 모드별로 다르게 하려면 PAPER__ / DEMO__ / LIVE__ 접두어를 붙인다. 사용할 수 있는 키는 bot 의 sync_settings 참고.
-MODE=paper,kis-demo,live
+# 12/3 사용자 요청: SOXL/SOXS 단타·가상매매·모의투자 중단. 실계좌만 (AI 추천 종목 매수 전용)
+MODE=live
 CLAUDE_MODEL=claude-haiku-5-5
 CLAUDE_EFFORT=high
 DECISION_INTERVAL_SEC=180
@@ -26,9 +27,10 @@ LIVE__ORDER_TEST_SYMBOL=SOXL
 LIVE__ORDER_TEST_SELL=false
 LIVE__STRATEGY=orb
 # 주문 테스트(주간거래 11/25 10:02 SOXL 1주)는 끝났으므로 실계좌는 정규장만. 프리·주간거래에서는 테스트 외 매매가 없었다
-LIVE__SESSIONS=regular
-# 12/3: 정규장만 (페이지의 장외 켜기 무시)
-LIVE__REGULAR_ONLY=true
+LIVE__SESSIONS=regular,pre,post
+# 12/3: SOXL/SOXS 매매 엔진 끔 (보유 중이면 청산만). AI 추천 매수는 프리·정규·애프터마켓
+LIVE__ENGINE_OFF=true
+LIVE__REGULAR_ONLY=false
 LIVE__CAPITAL_KRW=2000000
 LIVE__DAILY_TARGET_KRW=200000
 LIVE__DAILY_MAX_LOSS_KRW=200000

@@ -29,7 +29,8 @@ START_KRW = 10_000_000
 MAX_POS = 8
 POS_FRAC = 0.10                  # 종목당 자산의 10%
 ORDER_DAYS = 3                   # 매수 대기 주문 유효 기간(거래일 근사: 달력 4일)
-RUN_AT_ET = ((8, 45), (11, 30), (15, 0))
+RUN_AT_ET = ((7, 30), (10, 30), (13, 30), (16, 30))   # 프리마켓 · 정규장 2번 · 애프터마켓 (한국 겨울 21:30 · 00:30 · 03:30 · 06:30)
+BUY_PER_RUN, MIN_CONF = 2, 0.55                          # 회차마다 확신도 높은 순으로 최대 2개를 바로 삼
 PRICE = {"in": 4.0, "out": 20.0, "search": 10.0 / 1000}   # 기록용 비용 어림 (달러: 입력·출력 100만 토큰당, 검색 1회당)
 
 SYSTEM = """\
@@ -68,8 +69,9 @@ class Picks(BaseModel):
 
 
 # ── 시세 (Yahoo) ───────────────────────────────────────────
-def chart(sym: str, rng: str = "5d", interval: str = "5m") -> dict | None:
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range={rng}&interval={interval}&includePrePost=false"
+def chart(sym: str, rng: str = "5d", interval: str = "5m", prepost: bool = False) -> dict | None:
+    url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range={rng}&interval={interval}"
+           f"&includePrePost={'true' if prepost else 'false'}")
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=15) as r:
             res = (json.load(r).get("chart") or {}).get("result") or []
@@ -84,25 +86,25 @@ def chart(sym: str, rng: str = "5d", interval: str = "5m") -> dict | None:
     return {"meta": j.get("meta") or {}, "bars": bars}
 
 
-def check(p: Pick, quote_fn=chart) -> tuple[bool, str, float | None]:
-    """실제 시세로 추천을 거른다. (통과, 사유, 지금가)."""
+def check(p: Pick, quote_fn=chart) -> tuple[bool, str, float | None, str]:
+    """실제 시세로 추천을 거른다. (통과, 사유, 지금가, 바로 사기도 안 되는 이유 — 시세 없음·$2 미만·거래대금 부족이면 그 이름, 아니면 '')."""
     d = quote_fn(p.symbol.upper(), "1mo", "1d")
     if not d or not d["bars"]:
-        return False, "시세 없음 (미국 상장 아님?)", None
+        return False, "시세 없음 (미국 상장 아님?)", None, "nodata"
     last = d["bars"][-1][4]
     vols = [b[4] * b[5] for b in d["bars"][-10:]]
     dollar = sum(vols) / len(vols) if vols else 0
     if last < 2:
-        return False, f"주가 ${last:.2f} < $2", last
+        return False, f"주가 ${last:.2f} < $2", last, "price"
     if dollar < 3_000_000:
-        return False, f"하루 거래대금 ${dollar / 1e6:.1f}M 너무 작음", last
+        return False, f"하루 거래대금 ${dollar / 1e6:.1f}M 너무 작음", last, "liquidity"
     if not (p.stop < p.buy_below < p.target):
-        return False, "손절 < 매수가 < 목표 순서가 아님", last
+        return False, "손절 < 매수가 < 목표 순서가 아님", last, ""
     if p.buy_below > last * 1.02:
-        return False, f"매수가 ${p.buy_below:.2f} 가 지금가 ${last:.2f} 보다 높음 (뒤쫓기)", last
+        return False, f"매수가 ${p.buy_below:.2f} 가 지금가 ${last:.2f} 보다 높음 (뒤쫓기)", last, ""
     if p.buy_below < last * 0.7:
-        return False, f"매수가가 지금가보다 30% 넘게 낮음 (올 일 없음)", last
-    return True, "", last
+        return False, f"매수가가 지금가보다 30% 넘게 낮음 (올 일 없음)", last, ""
+    return True, "", last, ""
 
 
 # ── Claude 호출 ────────────────────────────────────────────
@@ -177,8 +179,8 @@ class Book:
             if sym in self.s["positions"] or any(o["symbol"] == sym for o in self.s["orders"]):
                 out.append({**p.model_dump(), "symbol": sym, "ok": False, "why": "이미 보유·대기 중"})
                 continue
-            ok, why, last = check(p, quote_fn)
-            row = {**p.model_dump(), "symbol": sym, "ok": ok, "why": why, "last": last}
+            ok, why, last, hard = check(p, quote_fn)
+            row = {**p.model_dump(), "symbol": sym, "ok": ok, "why": why, "last": last, "hard": hard}
             out.append(row)
             if ok:
                 self.s["orders"].append({"symbol": sym, "buy_below": p.buy_below, "stop": p.stop, "target": p.target,
@@ -324,6 +326,43 @@ def mirror(paper: Book, live: Book, since: int) -> None:
         if o["symbol"] not in live.s["positions"] and all(x["symbol"] != o["symbol"] for x in live.s["orders"]):
             live.s["orders"].append(dict(o))
     live.save()
+
+
+def buy_now(rows: list[dict], live: Book, now: datetime, n: int = BUY_PER_RUN, min_conf: float = MIN_CONF) -> list[str]:
+    """이번 회차 추천 중 확신도 높은 순으로 최대 n 개를 '지금 가격 근처'(추천 때 가격 +1% 이하)에 바로 사도록 실계좌 장부에 건다.
+    저점을 기다리지 않는다 (좋은 추천일수록 저점을 안 주고 올라가 실제로는 하나도 못 샀음). 다음 회차까지 안 사지면 취소."""
+    cands = [r for r in rows if r.get("last") and not r.get("hard") and r["confidence"] >= min_conf
+             and r["stop"] < r["last"] < r["target"]]
+    cands.sort(key=lambda r: -r["confidence"])
+    picked = []
+    for r in cands:
+        sym = r["symbol"]
+        if len(picked) >= n:
+            break
+        if sym in live.s["positions"] or any(o["symbol"] == sym for o in live.s["orders"]):
+            continue
+        live.s["orders"].append({"symbol": sym, "buy_below": round(r["last"] * 1.01, 4), "stop": r["stop"], "target": r["target"],
+                                 "horizon_days": max(5, min(60, r["horizon_days"])), "ts": now.isoformat(),
+                                 "expires": (now + timedelta(hours=20)).isoformat(), "thesis": r["thesis"],
+                                 "theme": r["theme"], "confidence": r["confidence"], "now": True})
+        picked.append(sym)
+    live.save()
+    return picked
+
+
+def tradable(now_et: datetime) -> str:
+    """지금 사고팔 수 있는 세션: 'pre' · 'regular' · 'post' 또는 ''. 주간거래(한국 낮)는 거래가 얇고 종목 지원이 불확실해 뺀다."""
+    d = now_et.date()
+    if not market_hours.trading_day(d):
+        return ""
+    t = now_et.time()
+    if market_hours.OPEN <= t < market_hours.close_time(d):
+        return "regular"
+    if datetime.strptime("04:00", "%H:%M").time() <= t < market_hours.OPEN:
+        return "pre"
+    if market_hours.close_time(d) <= t < market_hours.post_close_time(d):
+        return "post"
+    return ""
 
 
 def due(now_et: datetime, last_run: str) -> str:
@@ -512,10 +551,10 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                 book.s["last_run"] = key; book.save()
                 try:
                     picks, usage = ask_claude(cfg.model, book.context())
-                    n0 = len(book.s["orders"])
                     rows = book.add_picks(picks, usage, now)
                     if live:
-                        mirror(book, live, n0)
+                        got = buy_now(rows, live, now)
+                        log.info("AI 발굴 실매수 대기 등록: %s", ", ".join(got) or "없음")
                     log.info("AI 발굴 %s: 후보 %d개, 통과 %d개, 비용 약 $%.3f", key, len(rows), sum(r["ok"] for r in rows), usage.get("usd", 0))
                 except Exception as e:
                     log.warning("AI 발굴 실패: %s", e)
@@ -540,11 +579,11 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                 except Exception as e:
                     log.info("추천 채점 실패: %s", e)
                 book.s["tracked"] = time.time(); book.save()
-            d = now.date()
-            if market_hours.trading_day(d) and market_hours.OPEN <= now.time() < market_hours.close_time(d):
-                book.step(now)                                # 정규장 동안만 가상 체결
-                if live:
-                    live.step(now)                            # 실계좌 장부: 실제 주문
+            sess = tradable(now)
+            if sess == "regular":
+                book.step(now)                                # 가상 장부는 정규장에서만
+            if sess and live:                                 # 실계좌: 프리·정규·애프터에서 사고팔기 (시간외 시세 포함)
+                live.step(now, lambda sym, rng="5d", interval="5m": chart(sym, rng, interval, prepost=True))
         except Exception as e:
             log.info("AI 발굴 루프 오류: %s", e)
         stop.wait(every)

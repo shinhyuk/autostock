@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import json
 import dataclasses
 import logging
 import sys
@@ -92,6 +94,18 @@ def manual_buy(market, broker, sym: str, qty: int = 1, out=print) -> int:
     return 0
 
 
+def engine_off_plan(cfg) -> str:
+    """ENGINE_OFF 일 때: 들고 있는 포지션이 없으면 'idle'(매매 안 함), 있으면 'exit_only'(새 진입 없이 청산만). 아니면 ''."""
+    if not cfg.engine_off:
+        return ""
+    try:
+        with open(os.path.join(cfg.data_dir, f"state_{cfg.mode}.json"), encoding="utf-8") as f:
+            held = bool(json.load(f).get("open"))
+    except (FileNotFoundError, ValueError):
+        held = False
+    return "exit_only" if held else "idle"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="autostock", description="SOXL/SOXS AI 단타 자동매매")
     ap.add_argument("--mode", choices=["paper", "kis-demo", "live"], help=".env의 MODE 대신 사용")
@@ -123,6 +137,16 @@ def main() -> int:
     market_hours.ENABLED = cfg.sessions
     if not a.mode and len(cfg.modes) > 1 and not (a.simulate or a.check or a.order_test or a.buy):
         return supervise(cfg.modes)
+    plan = "" if (a.simulate or a.check or a.order_test or a.buy) else engine_off_plan(cfg)
+    if plan == "idle":
+        import time
+        logging.getLogger("engine").info("모드=%s  SOXL/SOXS 매매 엔진 꺼짐 (ENGINE_OFF) — 대기만 합니다", cfg.mode)
+        while True:                       # 감독 프로세스가 다시 띄우지 않도록 끝내지 않고 쉰다 (설정이 바뀌면 서비스가 재시작됨)
+            time.sleep(3600)
+    if plan == "exit_only":               # 들고 있던 것은 원래 손절·익절로 정리하고, 새로 사지는 않는다
+        cfg = dataclasses.replace(cfg, open_fade=False, orb_max_trades=0, box=False, noise=False, strategy="orb",
+                                  ext_strategy="", sessions=("regular",))
+        logging.getLogger("engine").info("모드=%s  엔진 꺼짐 — 보유 포지션 청산만 관리", cfg.mode)
     brain = None if a.check or a.order_test or a.buy else RuleBrain(cfg) if a.brain == "rule" else ClaudeBrain(cfg)
 
     if a.simulate:

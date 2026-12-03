@@ -1128,7 +1128,7 @@ def test_ext_tab_chart_card_and_page(tmp_path, monkeypatch):
     assert "이렇게 SOXL 매수했다면 40번: 목표 도달 0%" in html_ and "참고: 위·아래" in html_
     page = web.render_ext(cfg, "tok", now.astimezone(web.KST))
     assert "시간외 직접 매매" in page and "data-mode='ext'" in page and "애프터마켓" in page
-    assert "mode=ext" in web.render(cfg, "paper", "tok")                                   # 다른 탭에서도 이동 가능
+    assert "mode=ai" in web.render(cfg, "paper", "tok") and "mode=ext" not in web.render(cfg, "paper", "tok")   # 탭은 AI 발굴 + 실행 중 모드만
     # SOXL 이 박스 상단 → SOXS 매수 권장, 가격은 SOXS 자기 박스 기준
     store.merge("SOXL", [Bar(now.replace(second=0), 100, 100.9, 100.7, 100.8, 1)])
     store.merge("SOXS", [Bar(now.replace(second=0), 19.7, 19.7, 19.65, 19.66, 1)])
@@ -1445,7 +1445,7 @@ def test_chart_tab_levels_box_zones_and_page(monkeypatch, tmp_path):
     cfg = dataclasses.replace(Settings(), data_dir=str(tmp_path))
     page = web.render_board(cfg, "t")
     assert "id=bc" in page and "data-btf='1d'" in page and "계획 (AI 추천)" in page and "호가창" not in page
-    assert "mode=board" in web.render(cfg, "paper", "t")                                   # 탭 맨 앞에 '차트'
+    assert "mode=board" not in web.render(cfg, "paper", "t")                               # 차트 탭은 숨김 (주소로는 열림)
 
     class MK:
         def book_levels(self, s): return {"asks": [[100.1, 5]], "bids": [[100.0, 7]], "last": 100.05}
@@ -1902,11 +1902,15 @@ def test_discover_filters_picks_and_paper_trades(tmp_path):
 
 def test_discover_schedule_skips_holidays():
     from autostock import discover as dc
-    assert dc.due(datetime(2026, 11, 30, 8, 50, tzinfo=ET), "") == "2026-11-30 08:45"
-    assert dc.due(datetime(2026, 11, 30, 8, 50, tzinfo=ET), "2026-11-30 08:45") == ""          # 같은 회차 한 번만
-    assert dc.due(datetime(2026, 11, 30, 11, 40, tzinfo=ET), "2026-11-30 08:45") == "2026-11-30 11:30"
-    assert dc.due(datetime(2026, 11, 26, 8, 50, tzinfo=ET), "") == ""                          # 추수감사절
-    assert dc.due(datetime(2026, 11, 28, 8, 50, tzinfo=ET), "") == ""                          # 토요일
+    assert dc.due(datetime(2026, 11, 30, 7, 35, tzinfo=ET), "") == "2026-11-30 07:30"
+    assert dc.due(datetime(2026, 11, 30, 7, 35, tzinfo=ET), "2026-11-30 07:30") == ""          # 같은 회차 한 번만
+    assert dc.due(datetime(2026, 11, 30, 16, 40, tzinfo=ET), "2026-11-30 13:30") == "2026-11-30 16:30"
+    assert dc.due(datetime(2026, 11, 26, 7, 35, tzinfo=ET), "") == ""                          # 추수감사절
+    assert dc.due(datetime(2026, 11, 28, 7, 35, tzinfo=ET), "") == ""                          # 토요일
+    assert [dc.tradable(datetime(2026, 11, 30, h, m, tzinfo=ET)) for h, m in ((3, 0), (5, 0), (10, 0), (17, 0), (20, 30))] == \
+        ["", "pre", "regular", "post", ""]
+    assert dc.tradable(datetime(2026, 11, 27, 14, 0, tzinfo=ET)) == "post"                    # 조기폐장일 13:00 이후는 애프터
+    assert dc.tradable(datetime(2026, 11, 26, 10, 0, tzinfo=ET)) == ""
 
 
 def test_discover_live_book_places_real_orders_through_trader(tmp_path):
@@ -2062,3 +2066,32 @@ def test_ai_tab_shows_live_holdings_with_prices(tmp_path, monkeypatch):
     page = web.render_ai(dataclasses.replace(lc, mode="paper"), "t")
     assert "실계좌 AI 매수 (종목당 약 20만원 · 최대 8종목)" in page and "ABCD" in page and "$10.00 → $11.00" in page
     assert "+10.0%" in page and "+14,000원" in page and "목표 $13.00" in page
+
+
+def test_buy_now_picks_top_confidence_and_buys_at_current_price(tmp_path):
+    from autostock import discover as dc
+    calls = []
+    def trader(side, sym, qty, ref):
+        calls.append((side, sym, qty, ref)); return (qty, ref)
+    live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 5, trader)
+    R = lambda s, conf, last, stop=None, tgt=None, hard="": {"symbol": s, "confidence": conf, "last": last, "hard": hard, "stop": stop or last * 0.9,
+                                                            "target": tgt or last * 1.2, "horizon_days": 10, "thesis": "t", "theme": "t"}
+    rows = [R("LOW", .4, 10), R("MID", .6, 10), R("TOP", .8, 20), R("TINY", .9, 1.5, hard="price"), R("BAD", .95, 10, stop=11)]
+    now = datetime(2026, 12, 4, 7, 31, tzinfo=ET)
+    assert dc.buy_now(rows, live, now) == ["TOP", "MID"]                 # 확신도 순, 최대 2개, 거를 것 거름
+    assert live.s["orders"][0]["buy_below"] == round(20 * 1.01, 4)
+    day = int(now.timestamp())
+    px = {"TOP": 20.1, "MID": 10.05}
+    q = lambda sym, rng="5d", interval="5m": {"meta": {}, "bars": [(day + 60, px.get(sym, 500), px.get(sym, 500) * 1.005, px.get(sym, 500) * 0.995, px.get(sym, 500), 1000)]}
+    live.step(now + timedelta(minutes=5), q)                               # 다음 확인 때 지금가 근처로 바로 체결
+    assert set(live.s["positions"]) == {"TOP", "MID"} and {c[1] for c in calls} == {"TOP", "MID"}
+    assert next(c for c in calls if c[1] == "TOP")[2] == int(1_000_000 / 1400 * 0.2 / 20.1)
+
+
+def test_engine_off_idles_unless_holding(tmp_path):
+    from autostock.__main__ import engine_off_plan
+    cfg = dataclasses.replace(Settings(), data_dir=str(tmp_path), mode="live", engine_off=True)
+    assert engine_off_plan(cfg) == "idle"
+    (tmp_path / "state_live.json").write_text(json.dumps({"open": {"symbol": "SOXL", "qty": 3}}))
+    assert engine_off_plan(cfg) == "exit_only"                                        # 들고 있으면 청산만 관리
+    assert engine_off_plan(dataclasses.replace(cfg, engine_off=False)) == ""
