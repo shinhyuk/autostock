@@ -686,6 +686,15 @@ details.more>summary{list-style:none;cursor:pointer;font-size:13px;color:var(--m
 .tl .s{font-size:13px;color:var(--mut);margin-top:1px}.tl .s.up{color:var(--up)}.tl .s.dn{color:var(--dn)}.tl .r{text-align:right;white-space:nowrap}
 .tl .v{font-size:15.5px;font-weight:700}.tl .ai{font-size:12px;color:var(--mut);margin-top:4px;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.tl .ai .bd{padding:1px 6px;font-size:10.5px;margin-right:3px}
 .lg{flex:none;width:40px;height:40px;border-radius:50%;display:grid;place-items:center;font-size:11px;font-weight:800;letter-spacing:-.02em;color:#fff;background:hsl(var(--h) 52% 46%)}
+.tl .hr{border-top:1px solid var(--line);padding:13px 0}.tl .hr:first-child{border-top:0}.tl .hr .it{border:0;padding:0}
+.tl .px2{margin:6px 0 0 52px;font-size:13px;color:var(--mut);font-variant-numeric:tabular-nums}.tl .px2 b{color:var(--fg);font-weight:650}.tl .px2 b.up{color:var(--up)}.tl .px2 b.dn{color:var(--dn)}
+.tl .plan2{margin:10px 0 0 52px}.bar2{position:relative;height:6px;border-radius:3px;background:var(--track)}
+.bar2 .z{position:absolute;top:0;height:6px;border-radius:3px;background:color-mix(in srgb,var(--up) 22%,transparent)}
+.bar2 u{position:absolute;top:-3px;width:2px;height:12px;margin-left:-1px;background:var(--mut);text-decoration:none}
+.bar2 i{position:absolute;top:-4px;width:10px;height:10px;margin-left:-5px;margin-top:1px;border-radius:50%;background:var(--fg);border:2px solid var(--card)}
+.tl .lbl{display:flex;justify-content:space-between;gap:8px;margin-top:6px;font-size:12px;color:var(--mut);font-variant-numeric:tabular-nums;white-space:nowrap}
+.tl .lbl .up{color:var(--up)}.tl .lbl .dn{color:var(--dn)}.tl .lbl .bd{padding:1px 6px;font-size:10.5px;margin-right:4px;color:var(--up)}
+.tl .legend{font-size:12px;color:var(--mut);line-height:1.5;padding:10px 0 12px;border-top:1px solid var(--line)}
 """
 
 def _logo(sym: str) -> str:
@@ -757,25 +766,39 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me") ->
                + (f"<div class='chg {cls(pnl)}'>{won(pnl)} ({pnl / base * 100:+.1f}%)</div>" if base > 0 else "")
                + (f"<div class=row2>{''.join(extra)}</div>" if extra else "") + "</section>")
 
-    # 보유: 종목마다 한 줄 (왼쪽 이름·수량, 오른쪽 평가금액·손익). AI 가 관리하는 종목은 손절선 표시
+    # 보유: 종목마다 (왼쪽 이름·수량, 오른쪽 평가금액·손익) + 산 값 → 지금. AI 가 관리하는 종목은 손절(익절)선·목표를 막대와 함께
+    usd = lambda v: f"${v:,.2f}"                      # noqa: E731
     rows = []
     for h in sorted(holds, key=lambda h: -hv(h)):
         s_, p = h["symbol"], st["positions"].get(h["symbol"])
         v, pl = hv(h) * fx2, (h.get("pnl") or 0) * fx2
+        avg, cur = h.get("avg") or (p or {}).get("entry"), h.get("last") or prices.get(s_)
         r = h.get("pnl_pct")
         if r is None:
-            r = (h["last"] / h["avg"] - 1) * 100 if h.get("avg") and h.get("last") else 0.0
-        tag = ""
-        if p:
-            cur = h.get("last") or prices.get(s_, p["entry"])
-            up_ = "↑" if p["stop"] > p.get("stop0", p["stop"]) else ""
-            tag = (f"<div class=ai><span class='bd buy'>AI</span>손절 ${p['stop']:.2f}{up_}"
-                   + (f" · {(p['stop'] / cur - 1) * 100:+.0f}%" if cur else "") + "</div>")
-        rows.append(f"<div class=it>{_logo(s_)}<div class=nm><div class=n>{e(h.get('name') or s_)}</div>"
-                    f"<div class=s>{h['qty']:,}주 · {e(s_)}</div>{tag}</div>"
-                    f"<div class=r><div class=v>{v:,.0f}원</div><div class='s {cls(pl)}'>{won(pl)} ({r:+.1f}%)</div></div></div>")
+            r = (cur / avg - 1) * 100 if avg and cur else 0.0
+        px = (f"<div class=px2>산 값 <b>{usd(avg)}</b> → 지금 <b class={cls(r)}>{usd(cur)}</b></div>" if avg and cur else "")
+        plan = ""
+        if p and cur:
+            base = avg or p["entry"]
+            stop, tgt = p["stop"], p["target"]
+            lock = stop > base                           # 손절선이 산 값 위로 올라옴 → 닿으면 이익 확정(익절)
+            lo = min(stop, base, cur) * 0.98
+            hi = max(tgt, cur, p.get("high", cur)) * 1.02
+            at = lambda x: max(0.0, min(100.0, (x - lo) / (hi - lo) * 100))   # noqa: E731
+            plan = (f"<div class=plan2><div class=bar2><span class=z style='left:{at(stop):.1f}%;width:{at(tgt) - at(stop):.1f}%'></span>"
+                    f"<u style='left:{at(base):.1f}%'></u><i style='left:{at(cur):.1f}%'></i></div>"
+                    f"<div class=lbl><span class={'up' if lock else 'dn'}><span class='bd buy'>AI</span>"
+                    f"{'익절선' if lock else '손절'} {usd(stop)} ({(stop / base - 1) * 100:+.1f}%)</span>"
+                    f"<span>목표 {usd(tgt)} ({(tgt / base - 1) * 100:+.1f}%)</span></div></div>")
+        rows.append(f"<div class=hr><div class=it>{_logo(s_)}<div class=nm><div class=n>{e(h.get('name') or s_)}</div>"
+                    f"<div class=s>{h['qty']:,}주 · {e(s_)}</div></div>"
+                    f"<div class=r><div class=v>{v:,.0f}원</div><div class='s {cls(pl)}'>{won(pl)} ({r:+.1f}%)</div></div></div>"
+                    f"{px}{plan}</div>")
+    note = ("<div class=legend>AI 종목은 손절선 아래로 내려가면 팔아요. 값이 오르면 손절선도 따라 올라가고, 산 값 위로 올라오면 "
+            "익절선이 돼요 (닿으면 이익 확정). 목표는 참고값이라, 닿아도 더 오르면 계속 들고 가요.</div>"
+            if any(h["symbol"] in st["positions"] for h in holds) else "")
     out.append(f"<h2>보유 {len(rows)}</h2><section class='card tl'>"
-               + ("".join(rows) or "<div class=it><span class=s>없음</span></div>") + "</section>")
+               + ("".join(rows) or "<div class=it><span class=s>없음</span></div>") + note + "</section>")
 
     # 주문 중 (+ 증권사에 들어갔는데 체결 확인이 안 된 주문)
     unsure = [x for x in st.get("sent", []) if x.get("res") == "uncertain"]
