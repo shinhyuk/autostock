@@ -2506,3 +2506,28 @@ def test_conf_mult_and_one_stock_cap():
     assert dc.conf_mult(0.6) == 0.7 and dc.conf_mult(0.75) == 1.0 and dc.conf_mult(0.95) == 1.4 and dc.conf_mult(None) == 1.0
     # 기준 30만원 × 최대 배수(1.5 × 1.4) = 63만원 → 한 종목 상한 50만원
     assert 300_000 * 1.5 * 1.4 * dc.MAX_ONE_FRAC / 300_000 > 0 and 1_000_000 * dc.MAX_ONE_FRAC == 500_000
+
+
+def test_all_cash_mode_sizes_from_buying_power(tmp_path):
+    from datetime import datetime
+    from autostock import discover as dc, market_hours
+    now = datetime(2026, 12, 7, 10, 30, tzinfo=market_hours.ET)
+    calls = []
+
+    def trader(side, sym, qty, ref):
+        calls.append((side, sym, qty)); return qty, ref
+
+    def quote(sym, rng="5d", interval="5m", prepost=False):
+        return {"meta": {}, "bars": [(now.timestamp(), 10, 10, 10, 10, 1)]}
+
+    def mk(name, power):
+        b = dc.Book(str(tmp_path / name), 1400, 1_000_000, dc.ALL_CASH_FRAC, 5, trader, rules=True, atr_fn=lambda s_: 0.06,
+                    account_fn=lambda: {"holdings": [], "open": []}, cash_fn=lambda sym, px: power)
+        b.s["orders"].append({"symbol": "AAA", "buy_below": 10.0, "stop": 9, "target": 12, "horizon_days": 5, "ts": "x",
+                              "expires": "2099-01-01T00:00:00+00:00", "thesis": "t", "theme": "t", "confidence": .75})
+        b.step(now, quote)
+        return b
+    calls.clear(); mk("big", 20_000)                 # 장부 예산(약 $714)보다 훨씬 큰 주문 가능 금액 → 그 20% = $4000 → 400주
+    assert calls == [("buy", "AAA", 400)]
+    calls.clear(); b = mk("none", 0)                 # 주문 가능 금액 없음 → 안 삼
+    assert calls == [] and b.s["orders"][0]["err"]

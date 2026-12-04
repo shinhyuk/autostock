@@ -190,6 +190,8 @@ def rule_plan(entry: float, a: float | None) -> dict:
             "size_mult": min(max(RISK_REF / sp, 0.5), 1.5)}
 
 
+CASH_USE = 0.97               # 주문 가능 금액 중 실제로 쓰는 비율 (수수료·가격 변동 여유)
+ALL_CASH_FRAC = 0.2           # 계좌 현금 전부 모드: 종목당 기준 = (AI 보유 + 주문 가능 현금)의 20% × 위험·확신도 배수
 MAX_ONE_FRAC = 0.5             # 실계좌: 한 종목에 예산의 절반 넘게는 안 넣음
 
 
@@ -210,7 +212,7 @@ GONE_CHECKS = 5                  # 장부엔 있는데 계좌에 없다는 확�
 class Book:
     def __init__(self, folder: str, usdkrw: float = 1400.0, start_krw: float = START_KRW, frac: float = POS_FRAC,
                  max_pos: int = MAX_POS, trader=None, rules: bool = False, atr_fn=None, account_fn=None, adopt=(),
-                 reviewer=None):
+                 reviewer=None, cash_fn=None):
         """trader(side, symbol, qty, ref_price) → (체결 수량, 체결가) 또는 None. 없으면 가상 체결.
         rules=True 면 Claude 가 적은 손절·목표 대신 데이터로 정한 규칙(ATR 첫 손절·추적 손절·60거래일·같은 위험 금액)을 쓴다.
         account_fn() → {"holdings": [{symbol, qty, avg, last}], "open": [{symbol, side, qty, price}]} 실계좌 잔고·미체결.
@@ -224,6 +226,7 @@ class Book:
         self.account_fn = account_fn or getattr(trader, "account", None)
         self.adopt = [x.strip().upper() for x in adopt if x.strip()]
         self.reviewer = reviewer
+        self.cash_fn = cash_fn          # cash_fn(sym, price) → 지금 주문 가능한 달러. 있으면 예산 = AI 보유 평가액 + 이 돈 (계좌 현금 전부)
         self.lock = threading.Lock()
         os.makedirs(folder, exist_ok=True)
         try:
@@ -309,6 +312,8 @@ class Book:
                 return "미체결 주문이 걸려 있는 종목", True
         if len(today) >= self.max_pos:
             return f"오늘 주문 {len(today)}번 — 하루 한도", False
+        if self.cash_fn:
+            return "", False                                  # 계좌 현금 전부 모드: 예산 한도는 증권사 주문 가능 금액으로 (매수 직전 확인)
         if sum(x["qty"] * x["px"] for x in today) + amount_usd > self.budget_usd * 1.05:
             return "오늘 주문 금액 한도", False
         prices = self.s.get("prices", {})
@@ -473,6 +478,20 @@ class Book:
                     plan = rule_plan(last, self.atr_fn(sym)) if self.rules else None
                     mult = plan["size_mult"] * conf_mult(o.get("confidence")) if plan else 1.0
                     amount = min(eq * self.frac * mult, self.s["cash"], self.budget_usd * MAX_ONE_FRAC if self.trader else 1e18)
+                    if self.trader and self.cash_fn:          # 계좌 현금 전부 모드: 장부 예산 대신 지금 주문 가능한 돈으로
+                        if last > entry * 1.01 or time.time() - o.get("tried", 0) < 240:
+                            continue
+                        try:
+                            power = self.cash_fn(sym, last)
+                        except Exception as ex:
+                            power, o["err"] = None, f"주문 가능 금액 조회 실패: {ex}"[:120]
+                        if not power or power <= 0:
+                            o["err"] = o.get("err") or "주문 가능한 돈 없음"
+                            o["tried"] = time.time()
+                            continue
+                        cap = sum(p_["qty"] * prices.get(s_, self.s.get("prices", {}).get(s_, p_["entry"]))
+                                  for s_, p_ in self.s["positions"].items()) + power
+                        amount = min(cap * self.frac * mult, cap * MAX_ONE_FRAC, power * CASH_USE)
                     qty = int(amount / entry)
                     if qty >= 1 and self.trader:              # 실계좌: 지금가 근처 지정가로 실제 매수 (저점 아래로 내려온 뒤라 지금가 ≤ 대략 저점)
                         if last > entry * 1.01:
@@ -934,8 +953,21 @@ def live_book(live_cfg_fn):
     if "trader" not in _live:
         _live["trader"] = kis_trader(_kis_broker(lc))
     adopt = [x for x in (getattr(lc, "discover_live_adopt", "") or "").split(",") if x.strip()]
+    all_cash = getattr(lc, "discover_live_all_cash", False)
+    cash_fn = None
+    if all_cash:
+        broker = _kis_broker(lc)
+
+        def cash_fn(sym, price):
+            from .brokers import kis
+            if sym not in kis.EXCD_QUOTE:
+                code = exch_code(sym)
+                if not code:
+                    return None
+                kis.EXCD_QUOTE[sym] = code
+            return broker.buying_power(sym, price)
     return Book(os.path.join(lc.data_dir, "discover_live"), lc.usdkrw, budget, *live_sizing(lc), _live["trader"], rules=True,
-                adopt=adopt, reviewer=lambda sym, pos, last: review_target(lc.model, sym, pos, last))
+                adopt=adopt, reviewer=lambda sym, pos, last: review_target(lc.model, sym, pos, last), cash_fn=cash_fn)
 
 
 def _kis_broker(lc):
@@ -1013,6 +1045,8 @@ def live_sizing(lc) -> tuple[float, int]:
     """(종목당 비율, 최대 종목 수). DISCOVER_LIVE_PER_KRW 가 있으면 종목당 그 금액, 없으면 예산의 25%·4종목."""
     budget = getattr(lc, "discover_live_krw", 0) or 0
     per = getattr(lc, "discover_live_per_krw", 0) or 0
+    if getattr(lc, "discover_live_all_cash", False):
+        return ALL_CASH_FRAC, max(1, int(getattr(lc, "discover_live_max", 0) or LIVE_MAX_POS))
     if budget > 0 and per > 0:
         return min(1.0, per / budget), max(1, int(getattr(lc, "discover_live_max", 0) or budget // per))
     return LIVE_FRAC, LIVE_MAX_POS
