@@ -188,6 +188,34 @@ def fresh_account(mode: str = "live", max_age: float = 5.0) -> dict | None:
     return r
 
 
+_refresh: dict = {}                       # 모드 → (진행 중 여부, 끝나면 켜지는 Event)
+_refresh_lock = threading.Lock()
+
+
+def refresh_async(mode: str = "live", max_age: float = 5.0) -> threading.Event | None:
+    """화면을 열 때: 잔고가 오래됐으면 뒤에서 새로 받기 시작하고, 끝나면 켜지는 Event 를 돌려준다 (화면은 기다리지 않음).
+    이미 받는 중이면 그 Event. 충분히 새것이면 None."""
+    old = _acct_cache.get(mode)
+    if old and time.time() - old.get("at", 0) <= max_age:
+        return None
+    with _refresh_lock:
+        running, ev = _refresh.get(mode, (False, None))
+        if running:
+            return ev
+        ev = threading.Event()
+        _refresh[mode] = (True, ev)
+
+    def run():
+        try:
+            fresh_account(mode, max_age)
+        finally:
+            with _refresh_lock:
+                _refresh[mode] = (False, ev)
+            ev.set()
+    threading.Thread(target=run, daemon=True).start()
+    return ev
+
+
 def account(cfg, mode: str, state: dict | None, live: dict | None) -> dict:
     """보유 종목. 가상매매는 봇 장부, 모의투자·실계좌는 백그라운드에서 받아 둔 증권사 잔고."""
     o = (state or {}).get("open")

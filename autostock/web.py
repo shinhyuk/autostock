@@ -9,6 +9,7 @@ from __future__ import annotations
 import hmac
 import html
 import json
+import logging
 import os
 import time
 from collections import defaultdict
@@ -20,6 +21,8 @@ from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 
 from . import config, extbox, market_hours
+
+log = logging.getLogger("web")
 
 MODES = {"paper": "가상매매", "kis-demo": "모의투자", "live": "실계좌"}
 KST = ZoneInfo("Asia/Seoul")
@@ -706,7 +709,12 @@ def _logo(sym: str) -> str:
 FIRST = {"목표 도달": ("win", "목표 ✓"), "손절": ("loss", "손절"), "보유 기간 끝": ("", "기간 끝"), "추적 매도": ("win", "추적 매도")}
 
 
-def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me") -> str:
+REFRESH_JS = """<script>(()=>{const u=new URL(location.href);u.searchParams.set('wait','1');
+fetch(u,{cache:'no-store'}).then(r=>r.ok?r.text():null).then(t=>{if(!t)return;const m=new DOMParser().parseFromString(t,'text/html').querySelector('main');
+if(m)document.querySelector('main').replaceWith(m)}).catch(()=>{})})()</script>"""
+
+
+def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", refresh: bool = False) -> str:
     """메인 화면: 계좌 · 보유(산 값 → 지금 → 목표·손절) · 주문 중 · 판 것 · 최근 추천 · 추천 성적 · 장기 후보. 설명 글은 최소."""
     from . import discover
     e = html.escape
@@ -769,7 +777,8 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me") ->
     # 보유: 종목마다 (왼쪽 이름·수량, 오른쪽 평가금액·손익) + 산 값 → 지금. AI 가 관리하는 종목은 손절(익절)선·목표를 막대와 함께
     usd = lambda v: f"${v:,.2f}"                      # noqa: E731
     rows = []
-    for h in sorted(holds, key=lambda h: -hv(h)):
+
+    def hold_row(h):
         s_, p = h["symbol"], st["positions"].get(h["symbol"])
         v, pl = hv(h) * fx2, (h.get("pnl") or 0) * fx2
         avg, cur = h.get("avg") or (p or {}).get("entry"), h.get("last") or prices.get(s_)
@@ -790,10 +799,17 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me") ->
                     f"<div class=lbl><span class={'up' if lock else 'dn'}><span class='bd buy'>AI</span>"
                     f"{'익절선' if lock else '손절'} {usd(stop)} ({(stop / base - 1) * 100:+.1f}%)</span>"
                     f"<span>목표 {usd(tgt)} ({(tgt / base - 1) * 100:+.1f}%)</span></div></div>")
-        rows.append(f"<div class=hr><div class=it>{_logo(s_)}<div class=nm><div class=n>{e(h.get('name') or s_)}</div>"
-                    f"<div class=s>{h['qty']:,}주 · {e(s_)}</div></div>"
-                    f"<div class=r><div class=v>{v:,.0f}원</div><div class='s {cls(pl)}'>{won(pl)} ({r:+.1f}%)</div></div></div>"
-                    f"{px}{plan}</div>")
+        return (f"<div class=hr><div class=it>{_logo(s_)}<div class=nm><div class=n>{e(h.get('name') or s_)}</div>"
+                f"<div class=s>{h['qty']:,}주 · {e(s_)}</div></div>"
+                f"<div class=r><div class=v>{v:,.0f}원</div><div class='s {cls(pl)}'>{won(pl)} ({r:+.1f}%)</div></div></div>"
+                f"{px}{plan}</div>")
+    for h in sorted(holds, key=lambda h: -hv(h)):
+        try:
+            rows.append(hold_row(h))
+        except Exception as ex:                       # 한 종목 자료가 이상해도 화면 전체는 보이게
+            log.warning("보유 줄 오류 %s: %s", h.get("symbol"), ex)
+            rows.append(f"<div class=hr><div class=it>{_logo(str(h.get('symbol', '?')))}<div class=nm><div class=n>{e(str(h.get('symbol', '?')))}</div>"
+                        f"<div class=s>{e(str(h.get('qty', '')))}주</div></div></div></div>")
     note = ("<div class=legend>AI 종목은 손절선 아래로 내려가면 팔아요. 값이 오르면 손절선도 따라 올라가고, 산 값 위로 올라오면 "
             "익절선이 돼요 (닿으면 이익 확정). 목표는 참고값이라, 닿아도 더 오르면 계속 들고 가요.</div>"
             if any(h["symbol"] in st["positions"] for h in holds) else "")
@@ -927,7 +943,8 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me") ->
             "<meta http-equiv=refresh content=120><meta name=referrer content=no-referrer><title>AI 투자</title>"
             f"<style>{CSS}{AI_CSS}</style><main><header><h1>AI 투자</h1><span class=pill>{now:%m/%d %H:%M}"
             + (f" · 다음 추천 {nxt:%H:%M}" if nxt else "") + "</span></header>"
-            + f"<nav>{nav}</nav>" + "".join(out if view == "me" else pk) + "</main>")
+            + f"<nav>{nav}</nav>" + "".join(out if view == "me" else pk) + "</main>"
+            + (REFRESH_JS if refresh and view == "me" else ""))
 
 
 def book_last(folder: str, n: int = 5) -> list[dict]:
@@ -1206,9 +1223,19 @@ def make_handler(token: str):
             cfg = config.load("paper" if mode in ("ext", "board", "ai") else mode)   # 탭마다 그 모드의 자금·종목 설정으로 보여준다
             if u.path == "/":                              # 어떤 주소(예전 mode=paper 등)로 와도 새 화면: 내 현황 / AI 추천
                 view = q.get("view", ["me"])[0]
-                if view == "me":
-                    webdata.fresh_account("live")             # 내 현황은 열 때마다 증권사 잔고를 바로 받아서
-                self._send(render_ai(config.load("paper"), token, view=view).encode(), "text/html; charset=utf-8")
+                ev = webdata.refresh_async("live") if view == "me" else None   # 잔고는 뒤에서 새로 받고, 화면은 바로 보냄
+                if ev is not None and q.get("wait"):
+                    ev.wait(8)                                # 화면이 뒤이어 부른 요청: 새 잔고를 조금 기다렸다가
+                    ev = None
+                try:
+                    body = render_ai(config.load("paper"), token, view=view, refresh=ev is not None)
+                except Exception as ex:                      # 오류가 나도 흰 화면 대신 무엇이 잘못됐는지 보여준다
+                    log.exception("화면 오류")
+                    body = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+                            "<body style='font-family:system-ui,sans-serif;padding:24px;line-height:1.5'><h3>화면을 만들다 오류가 났어요</h3>"
+                            f"<p>{html.escape(type(ex).__name__)}: {html.escape(str(ex))[:300]}</p>"
+                            f"<p><a href='/?k={html.escape(token)}&view=picks'>AI 추천 탭</a> · <a href='/?k={html.escape(token)}'>다시 시도</a></p>")
+                self._send(body.encode(), "text/html; charset=utf-8")
                 return
             if mode == "board":
                 if u.path == "/data":
