@@ -947,7 +947,8 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                 try:
                     lc_ = live_cfg_fn()
                     if liquidate_syms(lc_) and lc_.kis_real.ok and len(lc_.kis_real.account_no) == 8:
-                        r = liquidate_step(lc_, now, _kis_broker(lc_))
+                        with LOCK:                            # 같은 증권사 연결을 속보 스레드와 번갈아 쓰도록
+                            r = liquidate_step(lc_, now, _kis_broker(lc_))
                         if r and (r["sold"] or r["err"]):
                             log.info("정리 매도: 판 것 %s, 남은 것 %s %s", r["sold"], r["left"], r["err"])
                 except Exception as e:
@@ -989,6 +990,8 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                 with LOCK:
                     live = live_book(live_cfg_fn) if live_cfg_fn else None
                     tok = getattr(live_cfg_fn(), "discover_buy_now", "") if live else ""
+                    if tok.lower() in ("off", "0", "none", "no"):
+                        tok = ""                                      # '지금 아무거나 1개 사기' 끔
                     if live and tok and live.s.get("buy_now_done") != tok and len(live.s["positions"]) < live.max_pos:
                         got = (seed_from_recent(folder, live, now, n=1, require_empty=False)   # 설정으로 요청한 '지금 1개 사기'
                                or force_one(folder, live, now))                               # 조건 맞는 게 없으면 아무거나 1개

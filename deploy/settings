@@ -69,12 +69,13 @@ LIVE__RECENT_SIZE_N=10
 # 돌파는 주도주(NVDA·AVGO·AMD) 시가 대비 평균이 돌파 방향으로 1% 이상일 때만 (research/constfilter.py)
 LIVE__ORB_LEAD_MIN=1
 # AI 발굴 실매수 (12/3 사용자 요청: 종목당 20~30만원, 5개 정도 사며 검증). 예산 100만 · 종목당 20만원 · 최대 5종목, 정규장만
-# 12/4 긴급: 한도를 넘는 중복 매수 의심 → 실계좌 AI 매수 즉시 중단 (원인 고친 뒤 다시 켬)
-LIVE__DISCOVER_LIVE_KRW=0
+# 12/4 긴급 중단 → 원인(체결 확인 안 된 주문을 다시 보냄) 고침: 사기 전 실계좌·미체결 확인, 주문 기록, 하루 5번·예산 한도, 정규장만.
+# 12/4 사용자 승인으로 다시 켬 ("중요한 거 있으면 사야지"): 속보(20초마다) · 정기 추천 → 종목당 20만원, 최대 5종목
+LIVE__DISCOVER_LIVE_KRW=1000000
 LIVE__DISCOVER_LIVE_PER_KRW=200000
 LIVE__DISCOVER_LIVE_MAX=5
-# 12/4 사용자 요청: 최근 추천 중 1개를 다음 거래 시간에 바로 (사실상 시장가) 사보기. 값을 바꾸면 다시 1개 삼
-LIVE__DISCOVER_BUY_NOW=20261204b
+# '최근 추천 중 아무거나 1개 지금 사기' (값을 바꾸면 1번). 다시 켤 때 뜻밖의 매수가 없도록 끔
+LIVE__DISCOVER_BUY_NOW=off
 # 12/4 사용자 요청: 예전 SOXL/SOXS 보유분은 정규장(한국 23:35~)에 전부 정리 매도 (계좌에 있을 때만, 이 ID 로 한 번)
 # 이락·버터플라이는 AI 가 넘겨받지 않고 그대로 둠 (DISCOVER_LIVE_ADOPT 비움)
 LIVE__LIQUIDATE=SOXS,SOXL
