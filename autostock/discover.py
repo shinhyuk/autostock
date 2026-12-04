@@ -1332,11 +1332,25 @@ def news_step(cfg, folder: str, books, now: datetime, fetch=None, screen=None, q
     day = now.strftime("%Y-%m-%d")
     if st.get("event_day") != day:
         st["event_day"], st["event_n"] = day, 0
+    ds = st.get("today") or {}
+    if ds.get("day") != day:
+        ds = {"day": day, "heads": 0, "judged": 0, "fail": 0}
+    ds["heads"] += len(new)
+    st["today"] = ds
     _save_news_state(folder, st)
     if not new:
         return None
     t0 = time.time()
-    alert, u1 = (screen or (lambda h: screen_news(cfg.model, h)))(new)
+    try:
+        alert, u1 = (screen or (lambda h: screen_news(cfg.model, h)))(new)
+        ds["judged"] += 1
+        ds.pop("err", None)
+    except Exception as ex:
+        ds["fail"] += 1
+        ds["err"] = str(ex)[:120]
+        _save_news_state(folder, st)
+        raise
+    _save_news_state(folder, st)
     _log(folder, "news.jsonl", {"ts": now.isoformat(), "kind": "alert", "n_heads": len(new), "usage": u1, "is_event": alert.is_event,
                                 "headline": alert.headline, "confidence": alert.confidence, "sec": round(time.time() - t0, 1)})
     if not alert.is_event or alert.confidence < 0.6 or not alert.picks or st["event_n"] >= EVENT_MAX_PER_DAY:

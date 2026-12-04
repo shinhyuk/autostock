@@ -862,8 +862,15 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
                     + (f" · {x['sec']:.0f}초 만에 판단" if x.get("sec") is not None else "") + "</div></div>"
                     + "<div class=r>" + ("".join("<span class='bd buy'>" + e(b) + "</span> " for b in x.get("bought") or []) or "<span class=bd>안 삼</span>") + "</div></div>"
                     for x in evs[-5:][::-1])
-    head = (f"속보 감시 · {datetime.fromtimestamp(polled, KST):%H:%M:%S} 확인 · 오늘 {len(today_ev)}건" if polled
+    head = (f"속보 감시 · {datetime.fromtimestamp(polled, KST):%H:%M:%S} 확인" if polled
             else f"속보 감시 · 장 시간에 {discover.NEWS_EVERY}초마다")
+    ds = nst.get("today") or {}
+    if ds.get("day") != datetime.now(ET).strftime("%Y-%m-%d"):
+        ds = {}
+    stat = (f"<p class=s>오늘(미국 날짜) 새 제목 {ds.get('heads', 0)}개 읽음 · AI 판단 {ds.get('judged', 0)}번"
+            f" · 살 만한 사건 {len(today_ev)}건"
+            + (f" · <span class='bd loss'>판단 실패 {ds['fail']}번 ({e(ds.get('err') or '')})</span>" if ds.get("fail") else "")
+            + f"<br>감시 시간: 한국 18:00 ~ 다음날 10:00 (미국 프리장~애프터장)</p>")
     srcs = nst.get("sources") or {}
     ok_n = sum(1 for v in srcs.values() if not v.get("err"))
     src_html = ""
@@ -874,7 +881,7 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
                         + (f"<span class='bd loss'>안 됨 · {e(v['err'])}</span>" if v.get("err") else
                            f"<span class=s>최근 {v.get('n', 0)}건 · 볼 것 {v.get('kept', 0)}건</span>") + "</div></div>"
                         for n_, v in srcs.items()) + "</section></details>")
-    pk.append(f"<h2>{head}</h2>" + (f"<section class='card lst'>{items}</section>" if items else "") + src_html)
+    pk.append(f"<h2>{head}</h2>" + stat + (f"<section class='card lst'>{items}</section>" if items else "") + src_html)
 
     # 최근 추천 (마지막 회차)
     last = next((r for r in book_last(folder) if not r.get("error")), None)
