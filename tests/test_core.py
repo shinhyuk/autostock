@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import dataclasses
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import anthropic
@@ -2261,35 +2261,66 @@ def test_live_adopts_requested_holdings_and_drops_sold_ones(tmp_path):
 
 
 def test_news_step_event_buys_fast_and_skips_chased(tmp_path):
+    """속보 → (웹 검색 없이) 한 번의 판단으로 종목까지 → 시세 확인 → 바로 주문. 이미 25% 넘게 오른 종목은 안 삼."""
     from autostock import discover as dc
     cfg = dataclasses.replace(Settings(), data_dir=str(tmp_path), model="claude-haiku-5-5")
-    book = dc.Book(str(tmp_path / "discover"), 1400)
+    folder = str(tmp_path / "discover")
+    book = dc.Book(folder, 1400)
     calls = []
     def trader(side, sym, qty, ref):
         calls.append((side, sym)); return (qty, ref)
-    live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 5, trader)
+    live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 5, trader, rules=True, atr_fn=lambda s_: 0.05)
     now = datetime(2026, 12, 4, 10, 5, tzinfo=ET)
-    heads = [{"ts": now.timestamp(), "publisher": "Reuters", "title": "White House orders federal agencies to upgrade cyber defenses", "tickers": ["CRWD"]}]
-    alert = dc.Alert(is_event=True, headline=heads[0]["title"], why="정부 보안 지출 확대", symbols=["CRWD", "SMALL", "HOT"], confidence=.8)
-    P = lambda s_, last: dc.Pick(symbol=s_, name=s_, theme="사이버보안", thesis="성명 수혜", buy_below=last, stop=last * .92, target=last * 1.15,
-                                 confidence=.75, horizon_days=7)
-    picks = dc.EventPicks(market_note="m", picks=[P("SMALL", 20.0), P("HOT", 30.0)])
+    heads = [{"ts": now.timestamp(), "publisher": "백악관 행정명령", "title": "Executive order directs federal agencies to upgrade cyber defenses", "tickers": []}]
+    FP = lambda s_, c: dc.FastPick(symbol=s_, name=s_, reason="정부 보안 지출 수혜", confidence=c)
+    alert = dc.Alert(is_event=True, headline=heads[0]["title"], why="정부 보안 지출 확대", confidence=.8,
+                     picks=[FP("SMALL", .8), FP("HOT", .85), FP("MEH", .6)])
     t = int(now.timestamp())
-    px = {"SMALL": (20.0, 19.0), "HOT": (30.0, 22.0)}          # (지금, 전일 종가): HOT 은 이미 +36%
+    px = {"SMALL": (20.0, 19.0), "HOT": (30.0, 22.0), "MEH": (10.0, 10.0)}   # (지금, 전일 종가): HOT 은 이미 +36%
     def quote(sym, rng="5d", interval="5m", prepost=False):
         last, prev = px.get(sym, (100.0, 100.0))
-        vol = 2_000_000
-        return {"meta": {"chartPreviousClose": prev, "exchangeName": "NMS"}, "bars": [(t - 60, last, last * 1.002, last * .998, last, vol)]}
-    r = dc.news_step(cfg, book, live, now, fetch=lambda qs: heads, screen=lambda h: (alert, {"usd": 0.001}),
-                     ask=lambda c: (picks, {"usd": 0.05, "search": 4}), quote_fn=quote)
-    assert r["bought"] == ["SMALL"] and ("buy", "SMALL") in calls and "SMALL" in live.s["positions"]   # 5분 안 기다리고 바로 체결
-    assert "HOT" not in live.s["positions"] and not any(o["symbol"] == "HOT" for o in live.s["orders"])
-    assert dc.news_step(cfg, book, live, now, fetch=lambda qs: heads, screen=lambda h: (alert, {}), ask=None, quote_fn=quote) is None   # 같은 제목 다시 안 봄
-    quiet = dc.Alert(is_event=False, headline="", why="", symbols=[], confidence=.2)
-    r2 = dc.news_step(cfg, book, live, now, fetch=lambda qs: [{**heads[0], "title": "Stocks mixed as investors await data"}],
-                      screen=lambda h: (quiet, {}), ask=None, quote_fn=quote)
-    assert r2["bought"] == [] and book.s["event_n"] == 1
+        return {"meta": {"chartPreviousClose": prev, "exchangeName": "NMS"}, "bars": [(t - 60, last, last * 1.002, last * .998, last, 2_000_000)]}
+    seen = []
+    r = dc.news_step(cfg, folder, lambda: (book, live), now, fetch=lambda qs: heads, screen=lambda h: (seen.append(h), (alert, {"usd": 0.001}))[1],
+                     quote_fn=quote, atr_fn=lambda s_: 0.05)
+    assert r["bought"] == ["SMALL"] and ("buy", "SMALL") in calls and "SMALL" in live.s["positions"]   # 기다리지 않고 바로 체결
+    assert "HOT" not in live.s["positions"] and "MEH" not in live.s["positions"]                       # 뒤쫓기 · 확신 0.7 미만
+    assert live.s["positions"]["SMALL"]["plan"] == "trail"
+    assert dc.news_step(cfg, folder, lambda: (book, live), now, fetch=lambda qs: heads, screen=lambda h: (alert, {}), quote_fn=quote) is None   # 같은 제목 다시 안 봄
+    assert len(seen) == 1
+    calm = dc.Alert(is_event=False, headline="", why="", confidence=.2, picks=[])
+    r2 = dc.news_step(cfg, folder, lambda: (book, live), now, fetch=lambda qs: [{**heads[0], "title": "Stocks mixed as investors await data"}],
+                      screen=lambda h: (calm, {"usd": 0.001}), quote_fn=quote)
+    assert r2["bought"] == []
+    lines = [json.loads(x) for x in open(tmp_path / "discover" / "news.jsonl")]
+    assert [x["kind"] for x in lines] == ["alert", "event", "alert"] and lines[1]["bought"] == ["SMALL"]
+    assert dc.news_state(folder)["event_n"] == 1
 
+
+def test_news_feeds_are_parsed_and_filtered(monkeypatch):
+    from autostock import discover as dc
+    now = datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc).timestamp()
+    rss = b"""<?xml version="1.0"?><rss version="2.0"><channel>
+      <item><title>Acme Defense Awarded $1.2 Billion Army Contract</title><description>RALEIGH -- Acme Defense (NASDAQ: ACME) today ...</description>
+        <pubDate>Fri, 04 Dec 2026 14:58:00 GMT</pubDate></item>
+      <item><title>Local Bakery Celebrates 10 Years &amp; Counting</title><pubDate>Fri, 04 Dec 2026 14:59:00 GMT</pubDate></item>
+      <item><title>Old News Corp Signs Contract</title><pubDate>Thu, 03 Dec 2026 09:00:00 GMT</pubDate></item></channel></rss>"""
+    atom = b"""<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Imposing Tariffs on Imported Semiconductors</title>
+      <updated>2026-12-04T14:55:00Z</updated><summary>By the authority vested in me ...</summary></entry></feed>"""
+    items = dc.parse_feed(rss, "PR Newswire", now)
+    assert [h["title"] for h in items] == ["Acme Defense Awarded $1.2 Billion Army Contract", "Local Bakery Celebrates 10 Years & Counting"]
+    assert items[0]["tickers"] == ["ACME"]                                                       # 90분 넘은 기사는 뺌
+    assert [bool(dc.WIRE_WORDS.search(h["title"])) for h in items] == [True, False]              # 보도자료는 시장 움직일 말이 있는 것만
+    a = dc.parse_feed(atom, "백악관 행정명령", now)
+    assert a and a[0]["title"].startswith("Imposing Tariffs")
+    pages = {"w": rss, "h": atom}
+    monkeypatch.setattr(dc, "_get", lambda url, timeout: pages[url] if url in pages else (_ for _ in ()).throw(TimeoutError()))
+    monkeypatch.setattr(dc, "news_headlines", lambda qs, timeout=10: [{"ts": now, "publisher": "Yahoo", "title": "Y", "tickers": []}])
+    monkeypatch.setattr(dc.time, "time", lambda: now)
+    st = {}
+    got = dc.gather_news(["q"], st, feeds=(("Wire", "w", True), ("WH", "h", False), ("Down", "x", True)))
+    assert sorted(h["title"] for h in got) == ["Acme Defense Awarded $1.2 Billion Army Contract", "Imposing Tariffs on Imported Semiconductors", "Y"]
+    assert st["Wire"]["n"] == 2 and st["Wire"]["kept"] == 1 and st["Down"]["err"] == "TimeoutError" and st["Yahoo 검색"]["n"] == 1
 
 def test_kis_buy_now_uses_marketable_limit_above_ask(kis):
     c, b = kis("real")
@@ -2410,3 +2441,21 @@ def test_liquidate_sells_listed_holdings_once_in_regular_session(tmp_path):
     b.hold.append({"symbol": "SOXL", "qty": 5, "avg": 30, "last": 31})              # 나중에 직접 산 SOXL 은 같은 ID 로는 안 팖
     assert dc.liquidate_step(lc, now + timedelta(days=3), b) is None and len(b.sells) == 2
 
+
+
+def test_status_tab_fetches_balance_fresh(monkeypatch):
+    import time
+    from autostock import webdata
+    calls = []
+    res = {"holdings": [{"symbol": "AAA", "qty": 1}], "at": 0}
+    def fetch(cfg, mode):
+        calls.append(mode); return dict(res, at=time.time())
+    monkeypatch.setattr(webdata, "_fetch_account", fetch)
+    monkeypatch.setattr(webdata.config, "load", lambda m=None: None)
+    monkeypatch.setattr(webdata, "_acct_cache", {"live": {"holdings": [], "at": time.time() - 30}})
+    assert webdata.fresh_account("live")["holdings"][0]["symbol"] == "AAA" and calls == ["live"]   # 30초 지난 잔고 → 바로 다시 받음
+    webdata.fresh_account("live")
+    assert calls == ["live"]                                                                       # 방금 받은 건 그대로
+    res = {"holdings": [], "error": "timeout", "at": 0}
+    webdata._acct_cache["live"]["at"] = time.time() - 30
+    assert webdata.fresh_account("live")["holdings"][0]["symbol"] == "AAA"                         # 순간 오류면 직전 값 유지

@@ -172,6 +172,22 @@ def account_refresher(stop: threading.Event, every: float = 30) -> None:
         stop.wait(every)
 
 
+def fresh_account(mode: str = "live", max_age: float = 5.0) -> dict | None:
+    """화면을 열 때: 받아 둔 잔고가 max_age 초보다 오래됐으면 지금 증권사에서 다시 받는다 (실패하면 받아 둔 것 그대로)."""
+    old = _acct_cache.get(mode)
+    if old and time.time() - old.get("at", 0) <= max_age:
+        return old
+    try:
+        r = _fetch_account(config.load(mode), mode)
+    except Exception as e:
+        log.info("잔고 바로 조회 실패: %s", e)
+        return old
+    if r.get("error") and old and not old.get("error"):
+        return old                                        # 순간 오류면 직전 값 유지
+    _acct_cache[mode] = r
+    return r
+
+
 def account(cfg, mode: str, state: dict | None, live: dict | None) -> dict:
     """보유 종목. 가상매매는 봇 장부, 모의투자·실계좌는 백그라운드에서 받아 둔 증권사 잔고."""
     o = (state or {}).get("open")

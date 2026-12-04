@@ -679,7 +679,7 @@ AI_CSS = """
 .score{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;text-align:center}.score .k{font-size:11.5px;color:var(--mut)}.score .v{font-size:18px;font-weight:800;font-variant-numeric:tabular-nums}
 details.more>summary{list-style:none;cursor:pointer;font-size:13px;color:var(--mut);margin:18px 2px 8px}details.more>summary::-webkit-details-marker{display:none}
 .th2{font-size:12.5px;color:var(--mut);margin-top:2px;white-space:normal}
-.acct2 .cap{font-size:13.5px;color:var(--mut);font-weight:600;margin-bottom:2px}.acct2 .chg{font-size:15px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
+.acct2 .cap{font-size:13.5px;color:var(--mut);font-weight:600;margin-bottom:2px;display:flex;justify-content:space-between}.acct2 .at{font-weight:500;font-size:12px}.acct2 .chg{font-size:15px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
 .acct2 .row2{margin-top:12px;padding-top:10px;border-top:1px solid var(--line)}
 .tl{padding:2px 16px}.tl .it{display:flex;align-items:center;gap:12px;padding:13px 0;border-top:1px solid var(--line);font-variant-numeric:tabular-nums}
 .tl .it:first-child{border-top:0}.tl .nm{flex:1;min-width:0}.tl .n{font-size:15.5px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -749,7 +749,10 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me") ->
         extra.append(f"<span>달러 <b>${acct['usd_cash']:,.0f}</b></span>")
     if sells:
         extra.append(f"<span>AI 실현 <b class={cls(real_pl)}>{won(real_pl * fx)}</b></span>")
-    out.append("<section class='card acct2'><div class=cap>내 주식</div>"
+    at = cache.get("at")
+    out.append("<section class='card acct2'><div class=cap>내 주식"
+               + (f"<span class=at>{datetime.fromtimestamp(at, KST):%H:%M:%S} 잔고</span>" if at and cache.get("holdings") is not None and not cache.get("error") else "")
+               + "</div>"
                + (f"<div class=tot>{val:,.0f}원</div>" if holds else "<div class=tot>0원</div>")
                + (f"<div class='chg {cls(pnl)}'>{won(pnl)} ({pnl / base * 100:+.1f}%)</div>" if base > 0 else "")
                + (f"<div class=row2>{''.join(extra)}</div>" if extra else "") + "</section>")
@@ -812,18 +815,27 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me") ->
             evs = [x for x in (json.loads(l) for l in f if l.strip()) if x.get("kind") == "event"]
     except (FileNotFoundError, ValueError):
         pass
-    try:
-        with open(os.path.join(folder, "state.json"), encoding="utf-8") as f:
-            polled = json.load(f).get("news_polled")
-    except (FileNotFoundError, ValueError):
-        pass
+    nst = discover.news_state(folder)
+    polled = nst.get("polled")
     today_ev = [x for x in evs if x["ts"][:10] == datetime.now(ET).strftime("%Y-%m-%d")]
     items = "".join(f"<div class=it><div class=l><b>{e(x['headline'][:90])}</b>"
-                    f"<div class=s>{datetime.fromisoformat(x['ts']).astimezone(KST):%H:%M} · 후보 {e(', '.join(x.get('picks') or []) or '없음')}</div></div>"
+                    f"<div class=s>{datetime.fromisoformat(x['ts']).astimezone(KST):%H:%M} · 후보 {e(', '.join(x.get('picks') or []) or '없음')}"
+                    + (f" · {x['sec']:.0f}초 만에 판단" if x.get("sec") is not None else "") + "</div></div>"
                     + "<div class=r>" + ("".join("<span class='bd buy'>" + e(b) + "</span> " for b in x.get("bought") or []) or "<span class=bd>안 삼</span>") + "</div></div>"
                     for x in evs[-5:][::-1])
-    head = f"속보 감시 · {datetime.fromtimestamp(polled, KST):%H:%M} 확인 · 오늘 {len(today_ev)}건" if polled else "속보 감시 · 장 시간에 3분마다"
-    pk.append(f"<h2>{head}</h2>" + (f"<section class='card lst'>{items}</section>" if items else ""))
+    head = (f"속보 감시 · {datetime.fromtimestamp(polled, KST):%H:%M:%S} 확인 · 오늘 {len(today_ev)}건" if polled
+            else f"속보 감시 · 장 시간에 {discover.NEWS_EVERY}초마다")
+    srcs = nst.get("sources") or {}
+    ok_n = sum(1 for v in srcs.values() if not v.get("err"))
+    src_html = ""
+    if srcs:
+        src_html = ("<details class=more><summary>뉴스 출처 " + f"{ok_n}/{len(srcs)} 정상 · {discover.NEWS_EVERY}초마다 ▾</summary>"
+                    "<section class='card lst'>" + "".join(
+                        f"<div class=it><div class=l><b>{e(n_)}</b></div><div class=r>"
+                        + (f"<span class='bd loss'>안 됨 · {e(v['err'])}</span>" if v.get("err") else
+                           f"<span class=s>최근 {v.get('n', 0)}건 · 볼 것 {v.get('kept', 0)}건</span>") + "</div></div>"
+                        for n_, v in srcs.items()) + "</section></details>")
+    pk.append(f"<h2>{head}</h2>" + (f"<section class='card lst'>{items}</section>" if items else "") + src_html)
 
     # 최근 추천 (마지막 회차)
     last = next((r for r in book_last(folder) if not r.get("error")), None)
@@ -1170,7 +1182,10 @@ def make_handler(token: str):
                 mode = cfg.mode
             cfg = config.load("paper" if mode in ("ext", "board", "ai") else mode)   # 탭마다 그 모드의 자금·종목 설정으로 보여준다
             if u.path == "/":                              # 어떤 주소(예전 mode=paper 등)로 와도 새 화면: 내 현황 / AI 추천
-                self._send(render_ai(config.load("paper"), token, view=q.get("view", ["me"])[0]).encode(), "text/html; charset=utf-8")
+                view = q.get("view", ["me"])[0]
+                if view == "me":
+                    webdata.fresh_account("live")             # 내 현황은 열 때마다 증권사 잔고를 바로 받아서
+                self._send(render_ai(config.load("paper"), token, view=view).encode(), "text/html; charset=utf-8")
                 return
             if mode == "board":
                 if u.path == "/data":
@@ -1279,6 +1294,8 @@ def main() -> int:
     threading.Thread(target=webdata.book_recorder, args=(threading.Event(),), daemon=True).start()
     from . import discover
     threading.Thread(target=discover.loop, args=(lambda: config.load("paper"), threading.Event(), 60, lambda: config.load("live")),
+                     daemon=True).start()
+    threading.Thread(target=discover.news_loop, args=(lambda: config.load("paper"), threading.Event(), lambda: config.load("live")),
                      daemon=True).start()
     from . import signals as sigbook
     threading.Thread(target=sigbook.labeler, args=(STORE, lambda: config.load().modes, config.load, threading.Event()),
