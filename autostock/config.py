@@ -95,6 +95,8 @@ class Settings:
     discover_live_per_krw: float = 0.0  # AI 발굴 실계좌 종목당 금액(원). 0이면 예산의 25%
     discover_live_max: int = 0          # AI 발굴 실계좌 최대 종목 수. 0이면 예산 ÷ 종목당 금액
     discover_live_adopt: str = ""       # 계좌에 이미 있는 종목 중 AI 장부가 넘겨받아 손절·추적 매도할 종목 (쉼표로)
+    liquidate: str = ""                 # 실계좌에 있으면 정규장에 전부 팔 종목 (쉼표로). liquidate_id 마다 한 번
+    liquidate_id: str = ""
     discover_live_krw: float = 0.0      # AI 발굴 실계좌 예산(원). 0=끔 (autostock/discover.py)
     engine_off: bool = False            # True 면 이 모드의 SOXL/SOXS 매매 엔진을 돌리지 않음 (보유 중이면 청산만 관리)
     start_krw: float = 0.0              # 실계좌에 넣은 돈(원). 있으면 '입금 대비 손익'을 보여줌
@@ -245,6 +247,8 @@ def _build(mode: str, modes: tuple[str, ...]) -> Settings:
         discover_buy_now=_s("DISCOVER_BUY_NOW"),
         discover_live_max=_i("DISCOVER_LIVE_MAX", 0),
         discover_live_adopt=_s("DISCOVER_LIVE_ADOPT").upper(),
+        liquidate=_s("LIQUIDATE").upper(),
+        liquidate_id=_s("LIQUIDATE_ID"),
         open_fade=_s("OPEN_FADE", "false").lower() in ("true", "1", "yes"),
         open_fade_min=_i("OPEN_FADE_MIN", 10),
         open_fade_pct=_f("OPEN_FADE_PCT", 4.0),

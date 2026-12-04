@@ -776,7 +776,10 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me") ->
 
     # 주문 중 (+ 증권사에 들어갔는데 체결 확인이 안 된 주문)
     unsure = [x for x in st.get("sent", []) if x.get("res") == "uncertain"]
-    if st["orders"] or unsure:
+    held_now = {h["symbol"]: h for h in holds}
+    liq = [] if discover.liquidate_state(lc).get("done") == getattr(lc, "liquidate_id", "") else \
+        [held_now[x] for x in discover.liquidate_syms(lc) if x in held_now]
+    if st["orders"] or unsure or liq:
         items = "".join(f"<div class=it>{_logo(o['symbol'])}<div class=nm><div class=n>{e(o['symbol'])}</div>"
                         + (f"<div class=s style='color:var(--warn)'>{e(o['err'])}</div>" if o.get("err") else
                            f"<div class=s>{e(o.get('theme', ''))}</div>")
@@ -784,6 +787,9 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me") ->
         items += "".join(f"<div class=it>{_logo(x['symbol'])}<div class=nm><div class=n>{e(x['symbol'])}</div>"
                          f"<div class=s>{x['qty']}주 · 체결되면 AI가 관리</div></div>"
                          f"<div class=r><span class='bd wait'>체결 확인 중</span></div></div>" for x in unsure)
+        items += "".join(f"<div class=it>{_logo(h['symbol'])}<div class=nm><div class=n>{e(h['symbol'])}</div>"
+                         f"<div class=s>{h['qty']:,}주 전부 · 정규장 23:35(한국)부터</div></div>"
+                         f"<div class=r><span class='bd loss'>정리 매도</span></div></div>" for h in liq)
         out.append(f"<h2>주문 중</h2><section class='card tl'>{items}</section>")
 
     # 판 것

@@ -834,12 +834,81 @@ def live_book(live_cfg_fn):
     if budget <= 0 or not lc.kis_real.ok or len(lc.kis_real.account_no) != 8:
         return None
     if "trader" not in _live:
-        from .brokers.kis import KISBroker
-        from . import webdata
-        _live["trader"] = kis_trader(KISBroker(webdata._client(lc, lc.kis_real), lc.kis_real.account_no, lc.kis_real.account_product))
+        _live["trader"] = kis_trader(_kis_broker(lc))
     adopt = [x for x in (getattr(lc, "discover_live_adopt", "") or "").split(",") if x.strip()]
     return Book(os.path.join(lc.data_dir, "discover_live"), lc.usdkrw, budget, *live_sizing(lc), _live["trader"], rules=True,
                 adopt=adopt)
+
+
+def _kis_broker(lc):
+    if "broker" not in _live:
+        from .brokers.kis import KISBroker
+        from . import webdata
+        _live["broker"] = KISBroker(webdata._client(lc, lc.kis_real), lc.kis_real.account_no, lc.kis_real.account_product)
+    return _live["broker"]
+
+
+# ── 한 번만 정리 매도: 설정 LIQUIDATE 의 종목이 계좌에 있으면 전부 판다 (정규장, 개장 5분 뒤부터, AI 매수가 꺼져 있어도) ──
+LIQ_FROM_MIN = 9 * 60 + 35
+
+
+def liquidate_syms(lc) -> list[str]:
+    return [x.strip().upper() for x in (getattr(lc, "liquidate", "") or "").split(",") if x.strip()]
+
+
+def liquidate_state(lc) -> dict:
+    try:
+        with open(os.path.join(lc.data_dir, "liquidate.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def liquidate_step(lc, now_et: datetime, broker, quote_fn=chart) -> dict | None:
+    """계좌를 직접 확인해 남은 수량을 판다. 이미 매도 주문이 걸려 있으면 겹쳐 내지 않고, 다 팔린 게 확인되면 그 ID 는 끝."""
+    from .brokers import kis
+    syms, lid = liquidate_syms(lc), getattr(lc, "liquidate_id", "") or ""
+    if not syms or not lid:
+        return None
+    st = liquidate_state(lc)
+    if st.get("done") == lid or tradable(now_et) != "regular" or now_et.hour * 60 + now_et.minute < LIQ_FROM_MIN:
+        return None
+    if st.get("id") == lid and time.time() - st.get("last", 0) < 90:
+        return None
+    st.update(id=lid, last=time.time())
+    hold = {h["symbol"]: h for h in broker.holdings() if h.get("qty", 0) > 0}
+    opens = broker.open_orders()
+    res = {"ts": now_et.isoformat(), "id": lid, "sold": [], "left": [s_ for s_ in syms if s_ in hold], "err": ""}
+    for sym in res["left"]:
+        h = hold[sym]
+        if any(o["symbol"] == sym and o["side"] == "sell" for o in opens):
+            continue                                          # 매도 주문이 이미 증권사에 있음
+        if sym not in kis.EXCD_QUOTE:
+            code = exch_code(sym, quote_fn)
+            if not code:
+                res["err"] = f"{sym} 거래소를 몰라 못 팖"; continue
+            kis.EXCD_QUOTE[sym] = code
+        ref = h.get("last")
+        if not ref:
+            d = quote_fn(sym, "1d", "5m")
+            ref = d["bars"][-1][4] if d and d["bars"] else None
+        if not ref:
+            continue
+        try:
+            f = broker.sell(sym, h["qty"], ref)
+        except Exception as e:
+            res["err"] = f"{sym}: {type(e).__name__}: {e}"[:160]; continue
+        if f:
+            res["sold"].append({"symbol": sym, "qty": f.qty, "price": f.price, "avg": h.get("avg"),
+                                "pnl_pct": round((f.price / h["avg"] - 1) * 100, 2) if h.get("avg") else None})
+    if not res["left"]:
+        st["done"] = lid                                      # 계좌에 하나도 안 남은 걸 확인한 뒤에만 끝
+    with open(os.path.join(lc.data_dir, "liquidate.json"), "w", encoding="utf-8") as f:
+        json.dump(st, f)
+    if res["sold"] or res["err"] or not res["left"]:
+        with open(os.path.join(lc.data_dir, "liquidate.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(res, ensure_ascii=False) + "\n")
+    return res
 
 
 def live_sizing(lc) -> tuple[float, int]:
@@ -860,6 +929,15 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
             now = market_hours.now_et()
             key = due(now, book.s.get("last_run", ""))
             live = live_book(live_cfg_fn) if live_cfg_fn else None
+            if live_cfg_fn:
+                try:
+                    lc_ = live_cfg_fn()
+                    if liquidate_syms(lc_) and lc_.kis_real.ok and len(lc_.kis_real.account_no) == 8:
+                        r = liquidate_step(lc_, now, _kis_broker(lc_))
+                        if r and (r["sold"] or r["err"]):
+                            log.info("정리 매도: 판 것 %s, 남은 것 %s %s", r["sold"], r["left"], r["err"])
+                except Exception as e:
+                    log.info("정리 매도 실패: %s", e)
             if key and os.environ.get("ANTHROPIC_API_KEY"):
                 book.s["last_run"] = key; book.save()
                 try:

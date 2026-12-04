@@ -75,6 +75,10 @@ LIVE__DISCOVER_LIVE_PER_KRW=200000
 LIVE__DISCOVER_LIVE_MAX=5
 # 12/4 사용자 요청: 최근 추천 중 1개를 다음 거래 시간에 바로 (사실상 시장가) 사보기. 값을 바꾸면 다시 1개 삼
 LIVE__DISCOVER_BUY_NOW=20261204b
+# 12/4 사용자 요청: 예전 SOXL/SOXS 보유분은 정규장(한국 23:35~)에 전부 정리 매도 (계좌에 있을 때만, 이 ID 로 한 번)
+# 이락·버터플라이는 AI 가 넘겨받지 않고 그대로 둠 (DISCOVER_LIVE_ADOPT 비움)
+LIVE__LIQUIDATE=SOXS,SOXL
+LIVE__LIQUIDATE_ID=20261204
 
 # 모의투자: 1000만원으로 SOXL/SOXS, 정규장만. (모든 탭: 매일 다시 채우지 않고 누적 손익을 반영한 자산으로 매매) 가상매매(기존 돌파 설정)와 나란히 비교하는 개선안:
 #  돌파(진입 마감 60분, 추적 손절 없음, 손절은 범위 중간값) + 범위 안 박스권 매매 (research/README.md)

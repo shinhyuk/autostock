@@ -2373,3 +2373,40 @@ def test_rule_plan_trailing_stop_and_risk_sizing(tmp_path):
     assert not live.s["positions"] and calls[-1][0] == "sell"
     tr = [json.loads(x) for x in open(live.p("trades.jsonl"))]
     assert tr[-1]["why"] == "추적 매도" and tr[-1]["pnl_pct"] > 0
+
+
+def test_liquidate_sells_listed_holdings_once_in_regular_session(tmp_path):
+    from autostock import discover as dc
+    from autostock.models import Fill
+    lc = dataclasses.replace(Settings(), data_dir=str(tmp_path), liquidate="SOXS,SOXL", liquidate_id="20261204")
+    class B:
+        def __init__(self):
+            self.hold = [{"symbol": "SOXS", "qty": 117, "avg": 38.6, "last": 34.9}, {"symbol": "EROC", "qty": 100, "avg": 7.0, "last": 7.3}]
+            self.open, self.sells = [], []
+        def holdings(self): return [dict(h) for h in self.hold]
+        def open_orders(self): return list(self.open)
+        def sell(self, sym, qty, ref):
+            self.sells.append((sym, qty, ref)); return self.fill
+    b = B(); b.fill = None
+    early = datetime(2026, 12, 4, 9, 31, tzinfo=ET)
+    assert dc.liquidate_step(lc, early, b) is None and not b.sells                   # 개장 직후(호가 넓음)는 기다림
+    assert dc.liquidate_step(lc, datetime(2026, 12, 4, 8, 0, tzinfo=ET), b) is None   # 시간외는 안 팖
+    now = datetime(2026, 12, 4, 9, 40, tzinfo=ET)
+    r = dc.liquidate_step(lc, now, b)
+    assert b.sells == [("SOXS", 117, 34.9)] and r["left"] == ["SOXS"] and not r["sold"]   # EROC 는 목록에 없어 안 건드림
+    assert dc.liquidate_step(lc, now, b) is None                                     # 90초 간격
+    st = json.load(open(tmp_path / "liquidate.json")); st["last"] = 0; json.dump(st, open(tmp_path / "liquidate.json", "w"))
+    b.open = [{"symbol": "SOXS", "side": "sell", "qty": 117, "price": 34.8}]        # 앞 주문이 증권사에 남아 있음 → 겹쳐 안 냄
+    dc.liquidate_step(lc, now, b)
+    assert len(b.sells) == 1
+    st = json.load(open(tmp_path / "liquidate.json")); st["last"] = 0; json.dump(st, open(tmp_path / "liquidate.json", "w"))
+    b.open, b.fill = [], Fill("SOXS", "sell", 117, 34.85)
+    r = dc.liquidate_step(lc, now, b)
+    assert r["sold"][0]["qty"] == 117 and r["sold"][0]["pnl_pct"] < 0
+    b.hold = [h for h in b.hold if h["symbol"] != "SOXS"]
+    st = json.load(open(tmp_path / "liquidate.json")); st["last"] = 0; json.dump(st, open(tmp_path / "liquidate.json", "w"))
+    r = dc.liquidate_step(lc, now, b)
+    assert r["left"] == [] and dc.liquidate_state(lc)["done"] == "20261204"
+    b.hold.append({"symbol": "SOXL", "qty": 5, "avg": 30, "last": 31})              # 나중에 직접 산 SOXL 은 같은 ID 로는 안 팖
+    assert dc.liquidate_step(lc, now + timedelta(days=3), b) is None and len(b.sells) == 2
+
