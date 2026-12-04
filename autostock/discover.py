@@ -21,6 +21,8 @@ import time
 import urllib.request
 from datetime import datetime, timedelta
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 from . import market_hours
@@ -188,24 +190,29 @@ def rule_plan(entry: float, a: float | None) -> dict:
             "size_mult": min(max(RISK_REF / sp, 0.5), 1.5)}
 
 
+REVIEW_RETRY_MIN = 10           # 목표 도달 판단이 실패하면 이만큼 뒤 다시
+NEXT_TARGET_MIN, NEXT_TARGET_MAX = 5.0, 60.0   # 계속 들고 갈 때 다음 점검 가격: 지금 가격 위 %
 UNCERTAIN_DAYS = 3              # 증권사에 들어갔는데 체결 확인이 안 된 주문: 그 종목은 이 기간 다시 주문하지 않고 계좌에서 확인
 GONE_CHECKS = 5                  # 장부엔 있는데 계좌에 없다는 확인이 연달아 이만큼이면 장부에서 뺌 (조회 순간 오류 대비)
 
 
 class Book:
     def __init__(self, folder: str, usdkrw: float = 1400.0, start_krw: float = START_KRW, frac: float = POS_FRAC,
-                 max_pos: int = MAX_POS, trader=None, rules: bool = False, atr_fn=None, account_fn=None, adopt=()):
+                 max_pos: int = MAX_POS, trader=None, rules: bool = False, atr_fn=None, account_fn=None, adopt=(),
+                 reviewer=None):
         """trader(side, symbol, qty, ref_price) → (체결 수량, 체결가) 또는 None. 없으면 가상 체결.
         rules=True 면 Claude 가 적은 손절·목표 대신 데이터로 정한 규칙(ATR 첫 손절·추적 손절·60거래일·같은 위험 금액)을 쓴다.
         account_fn() → {"holdings": [{symbol, qty, avg, last}], "open": [{symbol, side, qty, price}]} 실계좌 잔고·미체결.
         실계좌에서는 사기 전에 이걸로 '이미 있는지·주문이 걸려 있는지·예산 안인지' 확인하고, 늦게 체결된 것을 장부에 넣는다.
-        adopt: 계좌에 이미 있는 종목 중 이 장부가 맡아서 손절·추적 매도할 종목 (사용자가 정함)."""
+        adopt: 계좌에 이미 있는 종목 중 이 장부가 맡아서 손절·추적 매도할 종목 (사용자가 정함).
+        reviewer(sym, pos, last) → TargetCall: 추적 종목이 목표가에 닿으면 AI 가 들고 갈지·절반 팔지·다 팔지 정한다 (없으면 목표는 참고값)."""
         self.dir = folder
         self.frac, self.max_pos, self.trader, self.rules = frac, max_pos, trader, rules
         self.atr_fn = atr_fn or atr_pct
         self.budget_usd = start_krw / usdkrw
         self.account_fn = account_fn or getattr(trader, "account", None)
         self.adopt = [x.strip().upper() for x in adopt if x.strip()]
+        self.reviewer = reviewer
         self.lock = threading.Lock()
         os.makedirs(folder, exist_ok=True)
         try:
@@ -317,6 +324,44 @@ class Book:
         self.s["cash"] -= qty * entry
         self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "buy", "symbol": sym, "qty": qty, "price": entry, "note": why})
 
+    def _review(self, sym: str, pos: dict, last: float, now: datetime):
+        """목표가 도달 점검. 반환: (매도 이유, 가격) 이면 전량 매도, (None, None) 이면 계속 보유(절반 매도는 여기서 처리)."""
+        if pos.get("review_after") and now < datetime.fromisoformat(pos["review_after"]):
+            return None, None
+        try:
+            call = self.reviewer(sym, pos, last)
+        except Exception as ex:                                   # 판단 실패 → 10분 뒤 다시 (그동안은 추적 손절이 지킴)
+            pos["review_after"] = (now + timedelta(minutes=REVIEW_RETRY_MIN)).isoformat()
+            self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "review_fail", "symbol": sym, "err": str(ex)[:120]})
+            return None, None
+        pos.pop("review_after", None)
+        old_t = pos["target"]
+        pct = min(max(call.next_target_pct, NEXT_TARGET_MIN), NEXT_TARGET_MAX)
+        pos["target"] = round(last * (1 + pct / 100), 4)           # 다음 점검 가격
+        action = call.action
+        if action == "sell_half" and pos["qty"] < 2:
+            action = "hold"                                       # 1주는 반으로 못 나눔 → 들고 가고 손절선만 올림
+        rec = {"ts": now.isoformat(), "kind": "review", "symbol": sym, "price": last, "target": old_t, "action": action,
+               "reason": call.reason, "next_target": pos["target"]}
+        pos["reviews"] = (pos.get("reviews", []) + [{k: rec[k] for k in ("ts", "price", "action", "reason", "next_target")}])[-5:]
+        self.log("trades.jsonl", rec)
+        if action == "sell_all":
+            return "목표 도달 · AI 판단 전량 매도", last
+        if action == "sell_half":
+            q = pos["qty"] // 2
+            got = self.trader("sell", sym, q, last) if self.trader else (q, last)
+            if got and got[0] >= 1:
+                q_, px = got
+                pos["qty"] -= q_; self.s["cash"] += q_ * px
+                self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "sell_part", "symbol": sym, "qty": q_, "price": px,
+                                          "pnl_pct": round((px / pos["entry"] - 1) * 100, 2), "why": "목표 도달 · AI 판단 절반 매도"})
+            else:
+                pos["target"] = old_t                             # 주문이 안 들어감 → 다음 확인 때 다시 판단
+                pos["review_after"] = (now + timedelta(minutes=REVIEW_RETRY_MIN)).isoformat()
+                return None, None
+        pos["stop"] = round(max(pos["stop"], pos["entry"]), 4)    # 목표까지 왔으면 최소한 본전은 지키게
+        return None, None
+
     def reconcile(self, acct, now: datetime) -> None:
         """실계좌와 장부 맞추기: 늦게 체결된 주문·넘겨받을 종목은 장부에 넣고, 계좌에서 사라진 종목은 뺀다."""
         if not acct:
@@ -389,7 +434,10 @@ class Book:
                 if trail and not why:                         # 최고 종가에서 4×ATR 아래로 손절선을 끌어올림 (내리지는 않음)
                     pos["high"] = max(pos.get("high", pos["entry"]), max(b[4] for b in new))
                     pos["stop"] = round(max(pos["stop"], pos["high"] - RULE_K * pos["atr"]), 4)
-                if why and self.trader and acct and any(o["symbol"] == sym and o["side"] == "sell" for o in acct["open"]):
+                selling = bool(self.trader and acct and any(o["symbol"] == sym and o["side"] == "sell" for o in acct["open"]))
+                if trail and not why and not selling and self.reviewer and pos.get("target") and hi >= pos["target"]:
+                    why, px = self._review(sym, pos, last, now)    # 목표 도달 → AI 가 들고 갈지·절반·전부 매도 판단
+                if why and selling:
                     why = None                                # 이미 매도 주문이 걸려 있음 → 겹쳐 내지 않음
                 if why and self.trader:                       # 실계좌: 실제로 팔고 체결가로 기록 (안 팔리면 다음에 다시)
                     got = self.trader("sell", sym, pos["qty"], last)
@@ -825,6 +873,43 @@ LIVE_FRAC, LIVE_MAX_POS = 0.25, 4
 _live = {}
 
 
+class TargetCall(BaseModel):
+    action: Literal["hold", "sell_half", "sell_all"] = Field(description="hold=계속 보유, sell_half=절반 매도, sell_all=전부 매도")
+    reason: str = Field(description="판단 이유 한두 문장 (한국어)")
+    next_target_pct: float = Field(description="계속 들고 갈 경우 다음에 다시 점검할 가격: 지금 가격보다 몇 % 위 (5~60)")
+
+
+TARGET_SYSTEM = """\
+당신은 미국 주식 보유 종목을 관리하는 트레이더입니다. 이 종목이 처음 정한 목표가에 닿았습니다. 지금 들고 갈지, 절반만 팔아 이익을
+챙길지, 전부 팔지 정하세요. 목표가는 '점검 시점'일 뿐 반드시 팔 가격이 아닙니다.
+- 계속 들고 갈 이유: 산 이유(사건·테마)가 아직 진행 중, 새 호재, 강한 추세(거래량 동반 상승), 아직 시장이 다 반영 안 함.
+- 팔 이유: 재료 소진(뉴스 다 나옴), 하루 이틀에 너무 급하게 오름, 추세 꺾임, 악재, 산 이유가 사라짐.
+- 애매하면 절반 매도(sell_half). 남은 절반은 추적 손절선이 지킵니다 (최고가에서 4×ATR 아래, 본전 이하로는 안 내려감).
+- next_target_pct: 계속 들고 갈 때 다음 점검 가격. 출렁임(ATR)과 재료 크기에 맞게, 보통 10~30.
+- 모든 설명은 한국어."""
+
+
+def review_target(model: str, sym: str, pos: dict, last: float, client=None, quote_fn=None, news_fn=None) -> TargetCall:
+    """목표가에 닿은 종목: 최근 뉴스 제목과 가격 흐름을 보고 계속 보유·절반 매도·전부 매도를 정한다 (웹 검색 없이, 몇 초)."""
+    import anthropic
+    client = client or anthropic.Anthropic(timeout=45.0, max_retries=1)
+    d = (quote_fn or chart)(sym, "3mo", "1d")
+    closes = [(datetime.fromtimestamp(b[0], market_hours.ET).strftime("%m-%d"), round(b[4], 2), int(b[5] or 0))
+              for b in (d or {}).get("bars", [])[-25:]] if d else []
+    heads = (news_fn or (lambda q: news_headlines(q, max_age_min=4 * 24 * 60)))([sym])
+    held = (market_hours.now_et() - datetime.fromisoformat(pos["ts"])).days if pos.get("ts") else "?"
+    txt = (f"종목 {sym}\n산 값 ${pos['entry']:.2f} · 지금 ${last:.2f} ({(last / pos['entry'] - 1) * 100:+.1f}%) · 보유 {held}일 · "
+           f"{pos['qty']}주\n목표가 ${pos['target']:.2f} · 지금 손절선 ${pos['stop']:.2f} · 하루 출렁임(ATR) 약 ${pos.get('atr') or 0:.2f}\n"
+           f"산 이유: {pos.get('thesis') or '(없음)'}\n이전 판단: {json.dumps(pos.get('reviews', [])[-2:], ensure_ascii=False)}\n"
+           f"최근 일봉(날짜, 종가, 거래량): {closes}\n최근 뉴스 제목:\n"
+           + ("\n".join(f"- {datetime.fromtimestamp(h['ts'], market_hours.ET):%m-%d %H:%M} · {h['title']}" for h in heads[:15]) or "(없음)"))
+    resp = client.messages.parse(model=model, max_tokens=3000, system=TARGET_SYSTEM, output_format=TargetCall,
+                                 messages=[{"role": "user", "content": txt}])
+    if resp.parsed_output is None:
+        raise ValueError(f"목표 판단 응답 없음 ({resp.stop_reason})")
+    return resp.parsed_output
+
+
 def live_book(live_cfg_fn):
     """실계좌 장부 (예산이 0 이면 None). 한국투자증권 실전 키가 있어야 한다."""
     try:
@@ -838,7 +923,7 @@ def live_book(live_cfg_fn):
         _live["trader"] = kis_trader(_kis_broker(lc))
     adopt = [x for x in (getattr(lc, "discover_live_adopt", "") or "").split(",") if x.strip()]
     return Book(os.path.join(lc.data_dir, "discover_live"), lc.usdkrw, budget, *live_sizing(lc), _live["trader"], rules=True,
-                adopt=adopt)
+                adopt=adopt, reviewer=lambda sym, pos, last: review_target(lc.model, sym, pos, last))
 
 
 def _kis_broker(lc):

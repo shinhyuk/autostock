@@ -2464,3 +2464,38 @@ def test_status_tab_fetches_balance_fresh(monkeypatch):
     res = {"holdings": [], "error": "timeout", "at": 0}
     webdata._acct_cache["live"]["at"] = time.time() - 30
     assert webdata.fresh_account("live")["holdings"][0]["symbol"] == "AAA"                         # 순간 오류면 직전 값 유지
+
+
+def test_target_review_hold_half_all(tmp_path):
+    from datetime import datetime
+    from autostock import discover, market_hours
+    from autostock.discover import Book, TargetCall
+    now = datetime(2026, 12, 7, 10, 30, tzinfo=market_hours.ET)
+    sold = []
+
+    def trader(side, sym, qty, ref):
+        sold.append((side, sym, qty))
+        return qty, ref
+
+    def quote(sym, rng="5d", interval="5m", prepost=False):
+        return {"meta": {}, "bars": [(now.timestamp(), 11.5, 12.2, 11.4, 12.0, 1000)]}
+
+    for action, left, n_sold in (("hold", 10, 0), ("sell_half", 5, 1), ("sell_all", None, 1)):
+        sold.clear()
+        d = tmp_path / action
+        b = Book(str(d), 1400, 1_000_000, trader=trader, rules=True, account_fn=lambda: {"holdings": [{"symbol": "ABC", "qty": 10, "avg": 10, "last": 12}], "open": []},
+                 reviewer=lambda sym, pos, last, a=action: TargetCall(action=a, reason="테스트", next_target_pct=20))
+        b.s["positions"]["ABC"] = {"qty": 10, "entry": 10.0, "stop": 9.0, "stop0": 9.0, "atr": 0.3, "high": 10.0, "plan": "trail",
+                                   "target": 11.0, "ts": now.isoformat(), "until": "2027-03-01T00:00:00-05:00", "thesis": "", "theme": ""}
+        b.step(now, quote)
+        pos = b.s["positions"].get("ABC")
+        assert (pos["qty"] if pos else None) == left, action
+        assert len(sold) == n_sold
+        if pos:
+            assert pos["target"] == round(12.0 * 1.2, 4) and pos["stop"] >= 10.0 and pos["reviews"][-1]["action"] == action
+    # 판단 실패 → 팔지 않고 10분 뒤 다시
+    b = Book(str(tmp_path / "fail"), 1400, 1_000_000, rules=True, reviewer=lambda *a: 1 / 0)
+    b.s["positions"]["ABC"] = {"qty": 10, "entry": 10.0, "stop": 9.0, "atr": 0.3, "high": 10.0, "plan": "trail",
+                               "target": 11.0, "ts": now.isoformat(), "until": "2027-03-01T00:00:00-05:00"}
+    b.step(now, quote)
+    assert b.s["positions"]["ABC"]["qty"] == 10 and b.s["positions"]["ABC"]["review_after"]

@@ -799,6 +799,11 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
                     f"<div class=lbl><span class={'up' if lock else 'dn'}><span class='bd buy'>AI</span>"
                     f"{'익절선' if lock else '손절'} {usd(stop)} ({(stop / base - 1) * 100:+.1f}%)</span>"
                     f"<span>목표 {usd(tgt)} ({(tgt / base - 1) * 100:+.1f}%)</span></div></div>")
+            rv = (p.get("reviews") or [])[-1:]
+            if rv:
+                act = {"hold": "계속 보유", "sell_half": "절반 매도", "sell_all": "전부 매도"}.get(rv[0]["action"], rv[0]["action"])
+                plan += (f"<div class=s style='margin-top:4px'>{datetime.fromisoformat(rv[0]['ts']).astimezone(KST):%m-%d %H:%M} "
+                         f"목표 도달 → AI: <b>{e(act)}</b> · {e(rv[0]['reason'][:120])}</div>")
         return (f"<div class=hr><div class=it>{_logo(s_)}<div class=nm><div class=n>{e(h.get('name') or s_)}</div>"
                 f"<div class=s>{h['qty']:,}주 · {e(s_)}</div></div>"
                 f"<div class=r><div class=v>{v:,.0f}원</div><div class='s {cls(pl)}'>{won(pl)} ({r:+.1f}%)</div></div></div>"
@@ -811,7 +816,8 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
             rows.append(f"<div class=hr><div class=it>{_logo(str(h.get('symbol', '?')))}<div class=nm><div class=n>{e(str(h.get('symbol', '?')))}</div>"
                         f"<div class=s>{e(str(h.get('qty', '')))}주</div></div></div></div>")
     note = ("<div class=legend>AI 종목은 손절선 아래로 내려가면 팔아요. 값이 오르면 손절선도 따라 올라가고, 산 값 위로 올라오면 "
-            "익절선이 돼요 (닿으면 이익 확정). 목표는 참고값이라, 닿아도 더 오르면 계속 들고 가요.</div>"
+            "익절선이 돼요 (닿으면 이익 확정). 목표에 닿으면 AI 가 그때 뉴스·흐름을 보고 계속 보유 · 절반 매도 · 전부 매도를 정하고, "
+            "들고 가면 다음 목표를 다시 정해요 (손절선은 최소 본전으로 올림).</div>"
             if any(h["symbol"] in st["positions"] for h in holds) else "")
     out.append(f"<h2>보유 {len(rows)}</h2><section class='card tl'>"
                + ("".join(rows) or "<div class=it><span class=s>없음</span></div>") + note + "</section>")
