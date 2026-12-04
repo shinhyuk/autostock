@@ -190,6 +190,17 @@ def rule_plan(entry: float, a: float | None) -> dict:
             "size_mult": min(max(RISK_REF / sp, 0.5), 1.5)}
 
 
+MAX_ONE_FRAC = 0.5             # 실계좌: 한 종목에 예산의 절반 넘게는 안 넣음
+
+
+def conf_mult(c) -> float:
+    """확신도에 따라 금액 배수: 0.6 → 0.7배, 0.75 → 1배, 0.9 이상 → 1.3~1.4배."""
+    try:
+        return min(max(1 + (float(c) - 0.75) * 2, 0.7), 1.4)
+    except (TypeError, ValueError):
+        return 1.0
+
+
 REVIEW_RETRY_MIN = 10           # 목표 도달 판단이 실패하면 이만큼 뒤 다시
 NEXT_TARGET_MIN, NEXT_TARGET_MAX = 5.0, 60.0   # 계속 들고 갈 때 다음 점검 가격: 지금 가격 위 %
 UNCERTAIN_DAYS = 3              # 증권사에 들어갔는데 체결 확인이 안 된 주문: 그 종목은 이 기간 다시 주문하지 않고 계좌에서 확인
@@ -460,7 +471,8 @@ class Book:
                     eq = self.equity(prices)
                     entry = o["buy_below"]
                     plan = rule_plan(last, self.atr_fn(sym)) if self.rules else None
-                    amount = min(eq * self.frac * (plan["size_mult"] if plan else 1.0), self.s["cash"])
+                    mult = plan["size_mult"] * conf_mult(o.get("confidence")) if plan else 1.0
+                    amount = min(eq * self.frac * mult, self.s["cash"], self.budget_usd * MAX_ONE_FRAC if self.trader else 1e18)
                     qty = int(amount / entry)
                     if qty >= 1 and self.trader:              # 실계좌: 지금가 근처 지정가로 실제 매수 (저점 아래로 내려온 뒤라 지금가 ≤ 대략 저점)
                         if last > entry * 1.01:

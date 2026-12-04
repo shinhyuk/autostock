@@ -2398,7 +2398,7 @@ def test_rule_plan_trailing_stop_and_risk_sizing(tmp_path):
     q = lambda sym, rng="5d", interval="5m", prepost=False: {"meta": {}, "bars": [(t, o, h, l, c, 1) for t, o, h, l, c in seq]}
     live.step(now, q)
     pos = live.s["positions"]["AAA"]
-    budget = 1_000_000 / 1400 * 0.2 * (0.18 / 0.15)                 # ATR 5% → 손절 15% → 금액 1.2배
+    budget = 1_000_000 / 1400 * 0.2 * (0.18 / 0.15) * dc.conf_mult(.8)   # ATR 5% → 손절 15% → 금액 1.2배, 확신 0.8 → 1.1배
     assert calls[0][1] == int(budget / 10.0) and pos["plan"] == "trail" and pos["stop"] == 8.5 and pos["target"] == 10.8
     seq[:] = [(t0 + 600, 12, 13.0, 11.9, 12.8)]                     # Claude 목표(10.8)를 넘어도 팔지 않고, 손절선만 올라감
     live.step(now + timedelta(minutes=10), q)
@@ -2499,3 +2499,10 @@ def test_target_review_hold_half_all(tmp_path):
                                "target": 11.0, "ts": now.isoformat(), "until": "2027-03-01T00:00:00-05:00"}
     b.step(now, quote)
     assert b.s["positions"]["ABC"]["qty"] == 10 and b.s["positions"]["ABC"]["review_after"]
+
+
+def test_conf_mult_and_one_stock_cap():
+    from autostock import discover as dc
+    assert dc.conf_mult(0.6) == 0.7 and dc.conf_mult(0.75) == 1.0 and dc.conf_mult(0.95) == 1.4 and dc.conf_mult(None) == 1.0
+    # 기준 30만원 × 최대 배수(1.5 × 1.4) = 63만원 → 한 종목 상한 50만원
+    assert 300_000 * 1.5 * 1.4 * dc.MAX_ONE_FRAC / 300_000 > 0 and 1_000_000 * dc.MAX_ONE_FRAC == 500_000
