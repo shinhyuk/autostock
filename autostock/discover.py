@@ -115,17 +115,22 @@ def chart(sym: str, rng: str = "5d", interval: str = "5m", prepost: bool = False
     return {"meta": j.get("meta") or {}, "bars": bars}
 
 
-def check(p: Pick, quote_fn=chart) -> tuple[bool, str, float | None, str]:
+def check(p: Pick, quote_fn=chart, market: str = "us") -> tuple[bool, str, float | None, str]:
     """실제 시세로 추천을 거른다. (통과, 사유, 지금가, 바로 사기도 안 되는 이유 — 시세 없음·$2 미만·거래대금 부족이면 그 이름, 아니면 '')."""
     d = quote_fn(p.symbol.upper(), "1mo", "1d")
     if not d or not d["bars"]:
-        return False, "시세 없음 (미국 상장 아님?)", None, "nodata"
+        return False, "시세 없음 (미국 상장 아님?)" if market == "us" else "시세 없음 (상장 종목 코드 확인)", None, "nodata"
     last = d["bars"][-1][4]
     vols = [b[4] * b[5] for b in d["bars"][-10:]]
     dollar = sum(vols) / len(vols) if vols else 0
-    if last < 2:
+    if market == "kr":
+        if last < 1000:
+            return False, f"주가 {last:,.0f}원 < 1,000원", last, "price"
+        if dollar < 3e9:
+            return False, f"하루 거래대금 {dollar / 1e8:,.0f}억원 너무 작음", last, "liquidity"
+    elif last < 2:
         return False, f"주가 ${last:.2f} < $2", last, "price"
-    if dollar < 3_000_000:
+    elif dollar < 3_000_000:
         return False, f"하루 거래대금 ${dollar / 1e6:.1f}M 너무 작음", last, "liquidity"
     if not (p.stop < p.buy_below < p.target):
         return False, "손절 < 매수가 < 목표 순서가 아님", last, ""
@@ -212,7 +217,7 @@ GONE_CHECKS = 5                  # 장부엔 있는데 계좌에 없다는 확�
 class Book:
     def __init__(self, folder: str, usdkrw: float = 1400.0, start_krw: float = START_KRW, frac: float = POS_FRAC,
                  max_pos: int = MAX_POS, trader=None, rules: bool = False, atr_fn=None, account_fn=None, adopt=(),
-                 reviewer=None, cash_fn=None):
+                 reviewer=None, cash_fn=None, market: str = "us"):
         """trader(side, symbol, qty, ref_price) → (체결 수량, 체결가) 또는 None. 없으면 가상 체결.
         rules=True 면 Claude 가 적은 손절·목표 대신 데이터로 정한 규칙(ATR 첫 손절·추적 손절·60거래일·같은 위험 금액)을 쓴다.
         account_fn() → {"holdings": [{symbol, qty, avg, last}], "open": [{symbol, side, qty, price}]} 실계좌 잔고·미체결.
@@ -226,6 +231,7 @@ class Book:
         self.account_fn = account_fn or getattr(trader, "account", None)
         self.adopt = [x.strip().upper() for x in adopt if x.strip()]
         self.reviewer = reviewer
+        self.market = market            # "us" 또는 "kr" (kr 이면 금액 단위가 원: usdkrw=1 로 만든다)
         self.cash_fn = cash_fn          # cash_fn(sym, price) → 지금 주문 가능한 달러. 있으면 예산 = AI 보유 평가액 + 이 돈 (계좌 현금 전부)
         self.lock = threading.Lock()
         os.makedirs(folder, exist_ok=True)
@@ -265,7 +271,7 @@ class Book:
             if sym in self.s["positions"] or any(o["symbol"] == sym for o in self.s["orders"]):
                 out.append({**p.model_dump(), "symbol": sym, "ok": False, "why": "이미 보유·대기 중"})
                 continue
-            ok, why, last, hard = check(p, quote_fn)
+            ok, why, last, hard = check(p, quote_fn, self.market)
             row = {**p.model_dump(), "symbol": sym, "ok": ok, "why": why, "last": last, "hard": hard}
             out.append(row)
             if ok:
@@ -285,6 +291,7 @@ class Book:
             return None
         try:
             a = self.account_fn()
+            self.s["acct_snap"] = {"ts": time.time(), "holdings": list(a.get("holdings") or [])}   # 화면용 (국내 잔고)
             return {"hold": {h["symbol"]: h for h in a.get("holdings") or [] if h.get("qty", 0) > 0},
                     "open": list(a.get("open") or [])}
         except Exception as e:
@@ -292,7 +299,8 @@ class Book:
             return False
 
     def _today_sent(self, now: datetime) -> list[dict]:
-        d = now.astimezone(market_hours.ET).date().isoformat()
+        tz = market_hours.KST if self.market == "kr" else market_hours.ET
+        d = now.astimezone(tz).date().isoformat()
         return [x for x in self.s.get("sent", []) if x["ts"][:10] == d]
 
     def buy_block(self, sym: str, amount_usd: float, now: datetime, acct) -> tuple[str, bool]:
@@ -509,7 +517,7 @@ class Book:
                                 self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "skip", "symbol": sym, "why": block})
                             continue
                         o["tried"] = time.time()
-                        rec = {"ts": now.astimezone(market_hours.ET).isoformat(), "symbol": sym, "qty": want, "px": last,
+                        rec = {"ts": now.astimezone(market_hours.KST if self.market == "kr" else market_hours.ET).isoformat(), "symbol": sym, "qty": want, "px": last,
                                "target": o.get("target"), "thesis": o.get("thesis", ""), "theme": o.get("theme", "")}
                         self.s.setdefault("sent", []).append(rec)
                         self.save()                           # 주문 보내기 전에 기록 (도중에 꺼져도 다시 안 보냄)
@@ -911,7 +919,7 @@ class TargetCall(BaseModel):
 
 
 TARGET_SYSTEM = """\
-당신은 미국 주식 보유 종목을 관리하는 트레이더입니다. 이 종목이 처음 정한 목표가에 닿았습니다. 지금 들고 갈지, 절반만 팔아 이익을
+당신은 주식 보유 종목을 관리하는 트레이더입니다. 이 종목이 처음 정한 목표가에 닿았습니다. 지금 들고 갈지, 절반만 팔아 이익을
 챙길지, 전부 팔지 정하세요. 목표가는 '점검 시점'일 뿐 반드시 팔 가격이 아닙니다.
 - 계속 들고 갈 이유: 산 이유(사건·테마)가 아직 진행 중, 새 호재, 강한 추세(거래량 동반 상승), 아직 시장이 다 반영 안 함.
 - 팔 이유: 재료 소진(뉴스 다 나옴), 하루 이틀에 너무 급하게 오름, 추세 꺾임, 악재, 산 이유가 사라짐.
@@ -920,7 +928,8 @@ TARGET_SYSTEM = """\
 - 모든 설명은 한국어."""
 
 
-def review_target(model: str, sym: str, pos: dict, last: float, client=None, quote_fn=None, news_fn=None) -> TargetCall:
+def review_target(model: str, sym: str, pos: dict, last: float, client=None, quote_fn=None, news_fn=None,
+                  money=lambda v: f"${v:,.2f}") -> TargetCall:
     """목표가에 닿은 종목: 최근 뉴스 제목과 가격 흐름을 보고 계속 보유·절반 매도·전부 매도를 정한다 (웹 검색 없이, 몇 초)."""
     import anthropic
     client = client or anthropic.Anthropic(timeout=45.0, max_retries=1)
@@ -929,8 +938,8 @@ def review_target(model: str, sym: str, pos: dict, last: float, client=None, quo
               for b in (d or {}).get("bars", [])[-25:]] if d else []
     heads = (news_fn or (lambda q: news_headlines(q, max_age_min=4 * 24 * 60)))([sym])
     held = (market_hours.now_et() - datetime.fromisoformat(pos["ts"])).days if pos.get("ts") else "?"
-    txt = (f"종목 {sym}\n산 값 ${pos['entry']:.2f} · 지금 ${last:.2f} ({(last / pos['entry'] - 1) * 100:+.1f}%) · 보유 {held}일 · "
-           f"{pos['qty']}주\n목표가 ${pos['target']:.2f} · 지금 손절선 ${pos['stop']:.2f} · 하루 출렁임(ATR) 약 ${pos.get('atr') or 0:.2f}\n"
+    txt = (f"종목 {sym}\n산 값 {money(pos['entry'])} · 지금 {money(last)} ({(last / pos['entry'] - 1) * 100:+.1f}%) · 보유 {held}일 · "
+           f"{pos['qty']}주\n목표가 {money(pos['target'])} · 지금 손절선 {money(pos['stop'])} · 하루 출렁임(ATR) 약 {money(pos.get('atr') or 0)}\n"
            f"산 이유: {pos.get('thesis') or '(없음)'}\n이전 판단: {json.dumps(pos.get('reviews', [])[-2:], ensure_ascii=False)}\n"
            f"최근 일봉(날짜, 종가, 거래량): {closes}\n최근 뉴스 제목:\n"
            + ("\n".join(f"- {datetime.fromtimestamp(h['ts'], market_hours.ET):%m-%d %H:%M} · {h['title']}" for h in heads[:15]) or "(없음)"))

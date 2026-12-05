@@ -2531,3 +2531,60 @@ def test_all_cash_mode_sizes_from_buying_power(tmp_path):
     assert calls == [("buy", "AAA", 400)]
     calls.clear(); b = mk("none", 0)                 # 주문 가능 금액 없음 → 안 삼
     assert calls == [] and b.s["orders"][0]["err"]
+
+
+def test_kr_session_due_and_code():
+    from datetime import datetime
+    from autostock import discover_kr as kr
+    K = kr.KST
+    assert kr.code("5930") == "005930" and kr.code("005930.KS") == "005930"
+    assert kr.session(datetime(2026, 12, 7, 9, 5, tzinfo=K)) == "regular"
+    assert kr.session(datetime(2026, 12, 7, 15, 25, tzinfo=K)) == ""          # 동시호가는 안 함
+    assert kr.session(datetime(2026, 12, 5, 10, 0, tzinfo=K)) == ""           # 토요일
+    assert kr.session(datetime(2026, 12, 25, 10, 0, tzinfo=K)) == ""          # 휴장
+    assert kr.due(datetime(2026, 12, 7, 8, 25, tzinfo=K), "") == "2026-12-07 08:20"
+    assert kr.due(datetime(2026, 12, 7, 8, 25, tzinfo=K), "2026-12-07 08:20") == ""
+    assert kr.next_run(datetime(2026, 12, 5, 18, 0, tzinfo=K)) == datetime(2026, 12, 7, 8, 20, tzinfo=K)
+
+
+def test_kr_check_thresholds():
+    from autostock import discover as dc
+    from autostock.discover_kr import KRPick
+    p = KRPick(symbol="123456", name="x", theme="t", thesis="t", buy_below=9900, stop=9000, target=12000, confidence=.7, horizon_days=10)
+    q = lambda vol: (lambda *a, **k: {"meta": {}, "bars": [(i, 10000, 10000, 10000, 10000, vol) for i in range(10)]})   # noqa: E731
+    assert dc.check(p, q(1_000_000), "kr")[0] is True                         # 거래대금 100억
+    assert dc.check(p, q(10_000), "kr")[3] == "liquidity"                     # 1억
+    p2 = p.model_copy(update={"buy_below": 900, "stop": 800, "target": 1200})
+    assert dc.check(p2, lambda *a, **k: {"meta": {}, "bars": [(0, 950, 950, 950, 950, 10_000_000)]}, "kr")[3] == "price"
+
+
+def test_kr_live_book_buys_with_won_cash_and_sells(tmp_path):
+    from datetime import datetime
+    from autostock import discover as dc
+    from autostock.discover_kr import KST
+    now = datetime(2026, 12, 7, 10, 0, tzinfo=KST)
+    calls = []
+    hold = []
+
+    def trader(side, sym, qty, ref):
+        calls.append((side, sym, qty))
+        return qty, ref
+    px = {"v": 50_000}
+
+    def quote(sym, rng="5d", interval="5m", prepost=False):
+        if not sym[:1].isdigit():
+            return None
+        v = px["v"]
+        return {"meta": {}, "bars": [(now.timestamp(), v, v, v, v, 1000)]}
+    b = dc.Book(str(tmp_path / "kr"), 1.0, 1e12, dc.ALL_CASH_FRAC, 5, trader, rules=True, atr_fn=lambda s_: 0.05, market="kr",
+                account_fn=lambda: {"holdings": hold, "open": []}, cash_fn=lambda sym, p: 10_000_000)
+    b.s["orders"].append({"symbol": "123456", "buy_below": 51_000, "stop": 45_000, "target": 60_000, "horizon_days": 10, "ts": "x",
+                          "expires": "2099-01-01T00:00:00+00:00", "thesis": "t", "theme": "t", "confidence": .75})
+    b.step(now, quote)
+    # 주문 가능 1,000만원 → 20% × 위험 배수(18%/15%=1.2) = 240만원 → 48주
+    assert calls[0][:2] == ("buy", "123456") and calls[0][2] in (47, 48) and b.s["positions"]["123456"]["entry"] == 50_000
+    assert b.s["sent"][0]["ts"].startswith("2026-12-07")                       # 한국 날짜로 기록
+    hold.append({"symbol": "123456", "qty": calls[0][2], "avg": 50_000, "last": 40_000})
+    calls.clear(); px["v"] = 40_000
+    b.step(now, quote)                                                        # 손절선(15% 아래 = 42,500원) 아래 → 매도
+    assert calls[0][:2] == ("sell", "123456") and "123456" not in b.s["positions"]

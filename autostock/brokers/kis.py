@@ -454,3 +454,147 @@ class KISBroker:
 
     def sell(self, symbol: str, qty: int, ref_price: float) -> Fill | None:
         return self._order("sell", symbol, qty, self._limit("sell", symbol, ref_price))
+
+
+# ── 국내 주식 (코스피·코스닥) ─────────────────────────────────
+# TR ID·항목은 공식 샘플 examples_llm/domestic_stock (order_cash · inquire_balance · inquire_psbl_rvsecncl ·
+# inquire_psbl_order · order_rvsecncl · inquire_daily_ccld) 을 따른다. 종목은 6자리 코드, 금액은 원.
+class KISDomesticBroker:
+    def __init__(self, client: KISClient, account_no: str, product: str = "01", fill_timeout: float = 20.0):
+        if len(account_no) != 8:
+            raise ValueError("KIS_ACCOUNT_NO는 계좌번호 앞 8자리")
+        self.c, self.cano, self.prdt, self.timeout = client, account_no, product, fill_timeout
+        self.v = "V" if client.env == "demo" else "T"
+        self.order_state = ""
+
+    def holdings(self) -> list[dict]:
+        out = []
+        fk = nk = ""
+        for _ in range(5):                                   # 연속 조회 (보유 종목이 많을 때)
+            j = self.c.call("GET", "/uapi/domestic-stock/v1/trading/inquire-balance", self.v + "TTC8434R",
+                            {"CANO": self.cano, "ACNT_PRDT_CD": self.prdt, "AFHR_FLPR_YN": "N", "OFL_YN": "",
+                             "INQR_DVSN": "02", "UNPR_DVSN": "01", "FUND_STTL_ICLD_YN": "N", "FNCG_AMT_AUTO_RDPT_YN": "N",
+                             "PRCS_DVSN": "00", "CTX_AREA_FK100": fk, "CTX_AREA_NK100": nk})
+            for r in j.get("output1") or []:
+                qty = int(_num(r.get("hldg_qty")))
+                code = (r.get("pdno") or "").strip()
+                if qty <= 0 or not code:
+                    continue
+                last = _num(r.get("prpr"))
+                out.append({"symbol": code, "name": (r.get("prdt_name") or "").strip(), "qty": qty,
+                            "avg": _num(r.get("pchs_avg_pric")), "last": last or None,
+                            "value": _num(r.get("evlu_amt")) or (last * qty if last else None),
+                            "pnl": _num(r.get("evlu_pfls_amt")) if r.get("evlu_pfls_amt") else None,
+                            "pnl_pct": _num(r.get("evlu_pfls_rt")) if r.get("evlu_pfls_rt") else None})
+            fk, nk = (j.get("ctx_area_fk100") or "").strip(), (j.get("ctx_area_nk100") or "").strip()
+            if not nk:
+                break
+        return out
+
+    def cash(self) -> dict:
+        """원화 예수금 요약 (inquire-balance output2)."""
+        j = self.c.call("GET", "/uapi/domestic-stock/v1/trading/inquire-balance", self.v + "TTC8434R",
+                        {"CANO": self.cano, "ACNT_PRDT_CD": self.prdt, "AFHR_FLPR_YN": "N", "OFL_YN": "",
+                         "INQR_DVSN": "02", "UNPR_DVSN": "01", "FUND_STTL_ICLD_YN": "N", "FNCG_AMT_AUTO_RDPT_YN": "N",
+                         "PRCS_DVSN": "00", "CTX_AREA_FK100": "", "CTX_AREA_NK100": ""})
+        o = (j.get("output2") or [{}])
+        o = o[0] if isinstance(o, list) and o else (o or {})
+        return {"deposit": _num(o.get("dnca_tot_amt")), "d2": _num(o.get("prvs_rcdl_excc_amt")),
+                "stock": _num(o.get("scts_evlu_amt")), "total": _num(o.get("tot_evlu_amt"))}
+
+    def buying_power(self, code: str, price: float) -> float | None:
+        """미수 없이 살 수 있는 금액(원). 시장가 기준."""
+        j = self.c.call("GET", "/uapi/domestic-stock/v1/trading/inquire-psbl-order", self.v + "TTC8908R",
+                        {"CANO": self.cano, "ACNT_PRDT_CD": self.prdt, "PDNO": code, "ORD_UNPR": "",
+                         "ORD_DVSN": "01", "CMA_EVLU_AMT_ICLD_YN": "N", "OVRS_ICLD_YN": "N"})
+        o = j.get("output") or {}
+        for k in ("nrcvb_buy_amt", "ord_psbl_cash"):
+            if o.get(k) not in (None, ""):
+                return _num(o[k])
+        return None
+
+    def open_orders(self) -> list[dict]:
+        """정정·취소 가능한(아직 안 끝난) 주문. [{symbol, side, qty, price, odno, orgno}]. 모의투자는 조회 API 가 없어 빈 목록."""
+        if self.v == "V":
+            return []
+        j = self.c.call("GET", "/uapi/domestic-stock/v1/trading/inquire-psbl-rvsecncl", "TTTC0084R",
+                        {"CANO": self.cano, "ACNT_PRDT_CD": self.prdt, "INQR_DVSN_1": "0", "INQR_DVSN_2": "0",
+                         "CTX_AREA_FK100": "", "CTX_AREA_NK100": ""})
+        out = []
+        for r in j.get("output") or []:
+            q = int(_num(r.get("psbl_qty")))
+            code = (r.get("pdno") or "").strip()
+            if q > 0 and code:
+                out.append({"symbol": code, "side": "sell" if r.get("sll_buy_dvsn_cd") == "01" else "buy", "qty": q,
+                            "price": _num(r.get("ord_unpr")), "odno": r.get("odno", ""), "orgno": r.get("ord_gno_brno", "")})
+        return out
+
+    def _qty(self, code: str) -> int:
+        return next((h["qty"] for h in self.holdings() if h["symbol"] == code), 0)
+
+    def _avg(self, code: str) -> float | None:
+        return next((h["avg"] for h in self.holdings() if h["symbol"] == code and h["avg"]), None)
+
+    def _cancel(self, code: str, odno: str, orgno: str) -> None:
+        try:
+            self.c.call("POST", "/uapi/domestic-stock/v1/trading/order-rvsecncl", self.v + "TTC0013U",
+                        {"CANO": self.cano, "ACNT_PRDT_CD": self.prdt, "KRX_FWDG_ORD_ORGNO": orgno, "ORGN_ODNO": odno,
+                         "ORD_DVSN": "01", "RVSE_CNCL_DVSN_CD": "02", "ORD_QTY": "0", "ORD_UNPR": "0",
+                         "QTY_ALL_ORD_YN": "Y", "EXCG_ID_DVSN_CD": "KRX"})
+        except KISError as e:
+            log.warning("국내 주문 취소 실패(이미 체결됐을 수 있음): %s", e)
+
+    def _fill_price(self, code: str, side: str, odno: str) -> float | None:
+        try:
+            d = datetime.now(KST).strftime("%Y%m%d")
+            j = self.c.call("GET", "/uapi/domestic-stock/v1/trading/inquire-daily-ccld", self.v + "TTC0081R",
+                            {"CANO": self.cano, "ACNT_PRDT_CD": self.prdt, "INQR_STRT_DT": d, "INQR_END_DT": d,
+                             "SLL_BUY_DVSN_CD": "01" if side == "sell" else "02", "PDNO": code, "CCLD_DVSN": "01",
+                             "INQR_DVSN": "00", "INQR_DVSN_3": "00", "ORD_GNO_BRNO": "", "ODNO": odno, "INQR_DVSN_1": "",
+                             "CTX_AREA_FK100": "", "CTX_AREA_NK100": "", "EXCG_ID_DVSN_CD": "KRX"})
+            for r in j.get("output1") or []:
+                if r.get("odno") == odno and _num(r.get("avg_prvs")) > 0:
+                    return _num(r["avg_prvs"])
+        except KISError as e:
+            log.warning("국내 체결가 조회 실패: %s", e)
+        return None
+
+    def _order(self, side: str, code: str, qty: int) -> Fill | None:
+        """시장가 주문 → 20초 안에 잔고로 체결 확인, 안 되면 남은 수량 취소."""
+        tr = self.v + ("TTC0012U" if side == "buy" else "TTC0011U")
+        body = {"CANO": self.cano, "ACNT_PRDT_CD": self.prdt, "PDNO": code, "ORD_DVSN": "01", "ORD_QTY": str(qty),
+                "ORD_UNPR": "0", "EXCG_ID_DVSN_CD": "KRX", "SLL_TYPE": "01" if side == "sell" else "", "CNDT_PRIC": ""}
+        before = self._qty(code)
+        self.order_state = "sending"
+        try:
+            j = self.c.call("POST", "/uapi/domestic-stock/v1/trading/order-cash", tr, body)
+        except KISError:
+            self.order_state = "rejected"
+            raise
+        self.order_state = "sent"
+        o = j.get("output") or {}
+        odno, orgno = o.get("ODNO", ""), o.get("KRX_FWDG_ORD_ORGNO", "")
+        log.info("국내 주문 접수 %s %s x%d 시장가 (주문번호 %s)", side, code, qty, odno)
+        filled, deadline = 0, time.time() + self.timeout
+        while time.time() < deadline:
+            time.sleep(2)
+            filled = abs(self._qty(code) - before)
+            if filled >= qty:
+                break
+        if filled < qty:
+            self._cancel(code, odno, orgno)
+            time.sleep(1.5)
+            filled = abs(self._qty(code) - before)
+        if filled <= 0:
+            log.warning("국내 체결 확인 안 됨(취소 요청함): %s %s 주문번호 %s", side, code, odno)
+            return None
+        px = self._fill_price(code, side, odno) or (self._avg(code) if side == "buy" else None)
+        return Fill(code, side, min(filled, qty), px or 0.0)
+
+    def buy_now(self, code: str, qty: int, ref_price: float) -> Fill | None:
+        f = self._order("buy", code, qty)
+        return Fill(f.symbol, f.side, f.qty, f.price or ref_price) if f else None
+
+    def sell(self, code: str, qty: int, ref_price: float) -> Fill | None:
+        f = self._order("sell", code, qty)
+        return Fill(f.symbol, f.side, f.qty, f.price or ref_price) if f else None
