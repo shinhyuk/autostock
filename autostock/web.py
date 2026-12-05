@@ -948,6 +948,8 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
         pk.append(f"<details class=more><summary>장기 후보 (1~5년) ▾</summary><section class='card lst'>{rows}</section></details>")
 
     usd, n = discover.month_cost(folder, cfg.model)
+    u2, n2 = discover.month_cost(os.path.join(cfg.data_dir, "discover_kr"), cfg.model)   # 국내 추천도 합산
+    usd, n = usd + u2, n + n2
     pk.append(f"<div class=note style='text-align:center;margin-top:20px'>Claude 사용료 이번 달 약 ${usd:.2f} ({usd * fx:,.0f}원) · {n}회</div>")
     view = "picks" if view == "picks" else "me"
     try:
