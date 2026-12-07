@@ -21,7 +21,7 @@ from . import market_hours
 
 log = logging.getLogger("discover_kr")
 KST = market_hours.KST
-RUN_AT_KST = ((8, 20), (11, 0), (13, 30))       # 장 전 · 오전 · 오후
+RUN_AT_KST = ((8, 20), (9, 30), (10, 30), (11, 30), (12, 30), (13, 30), (14, 30))   # 장 전 + 장중 한 시간마다 (12/7 사용자: 빨리빨리)
 OPEN_T, CLOSE_T = (9, 0), (15, 20)              # 매매 시간 (15:20~15:30 동시호가는 뺌)
 # 휴장일 (주말 외). 빠진 날이 있어도 '오늘 코스피 시세가 있는 날에만 주문' 확인이 한 번 더 막는다.
 KR_HOLIDAYS = {"2026-12-25", "2026-12-31", "2027-01-01", "2027-02-08", "2027-02-09", "2027-03-01", "2027-05-05",
@@ -234,14 +234,26 @@ def loop(cfg_fn, stop: threading.Event, every: float = 60, live_cfg_fn=None) -> 
                 except Exception as e:
                     log.warning("국내 AI 발굴 실패: %s", e)
                     us._log(folder, "picks.jsonl", {"ts": now.isoformat(), "error": f"{type(e).__name__}: {e}"[:200], "picks": []})
-            if session(now) == "regular" and market_open_today(now):
+            sess = session(now)
+            opened = sess == "regular" and market_open_today(now)
+            if opened:
                 with us.LOCK:
                     paper_book(cfg).step(now, chart)
                     live = live_book(live_cfg_fn) if live_cfg_fn else None
                     if live:
                         live.step(now, chart)
+            lv = live_book(live_cfg_fn) if live_cfg_fn else None
+            nxt = next_run(now)
+            where = ("장중 · 1분마다 사고팔기 점검" if opened else "장중인데 오늘 코스피 시세가 아직 없음 (휴장?)" if sess
+                     else "장 쉬는 시간")
+            us.beat(cfg.data_dir, "kr", f"{where} · {'실매매 켜짐' if lv else '추천만'} · AI 보유 {len(lv.s['positions']) if lv else 0}"
+                    f" · 주문 대기 {len(lv.s['orders']) if lv else 0}" + (f" · 다음 추천 {nxt:%m/%d %H:%M}" if nxt else ""))
         except Exception as e:
             log.info("국내 AI 루프 오류: %s", e)
+            try:
+                us.beat(cfg_fn().data_dir, "kr", f"오류: {e}"[:150])
+            except Exception:
+                pass
         stop.wait(every)
 
 

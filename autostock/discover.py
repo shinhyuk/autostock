@@ -32,7 +32,8 @@ START_KRW = 10_000_000
 MAX_POS = 8
 POS_FRAC = 0.10                  # 종목당 자산의 10%
 ORDER_DAYS = 3                   # 매수 대기 주문 유효 기간(거래일 근사: 달력 4일)
-RUN_AT_ET = ((7, 30), (10, 30), (13, 30), (16, 30))   # 프리마켓 · 정규장 2번 · 애프터마켓 (한국 겨울 21:30 · 00:30 · 03:30 · 06:30)
+RUN_AT_ET = ((7, 0), (8, 45), (9, 45), (10, 45), (11, 45), (12, 45), (13, 45), (14, 45), (15, 30), (16, 30))
+# 12/7 사용자: "추천도 빨리빨리" → 프리장 2번 + 정규장 한 시간마다 + 애프터 1번 = 하루 10번 (한국 겨울 21:00 · 22:45 · 23:45 … 05:30 · 06:30)
 BUY_PER_RUN, MIN_CONF = 3, 0.5                           # 회차마다 확신도 높은 순으로 최대 3개를 바로 삼 (12/7 사용자: 공격적으로)
 MODEL_PRICE = {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2.0, 10.0), "claude-opus-5-5": (4.0, 20.0),
                "claude-fable-5-2": (8.0, 40.0)}               # 달러, 입력·출력 100만 토큰당 (Haiku 5.5 는 10만 토큰 이하 요청 기준)
@@ -498,6 +499,8 @@ class Book:
                         except Exception as ex:
                             power, o["err"] = None, f"주문 가능 금액 조회 실패: {ex}"[:120]
                         if not power or power <= 0:
+                            if not o.get("err"):
+                                self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "block", "symbol": sym, "why": "주문 가능한 돈 없음"})
                             o["err"] = o.get("err") or "주문 가능한 돈 없음"
                             o["tried"] = time.time()
                             continue
@@ -515,6 +518,8 @@ class Book:
                             acct = self._account()
                         block, drop = self.buy_block(sym, want * last, now, acct)
                         if block:
+                            if o.get("err") != block:             # 같은 이유는 한 번만 기록
+                                self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "block", "symbol": sym, "why": block})
                             o["err"] = block
                             if drop:
                                 self.s["orders"].remove(o)
@@ -529,6 +534,7 @@ class Book:
                         qty, entry = got if got else (0, entry)
                         if not qty:
                             o["err"] = getattr(self.trader, "last_error", "") or "주문 실패"
+                            self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "fail", "symbol": sym, "qty": want, "why": o["err"]})
                             if getattr(self.trader, "sent", True):   # 증권사에 들어갔는데 체결 확인 안 됨 → 다시 주문하지 않음
                                 rec["res"] = "uncertain"
                                 self.s.setdefault("hold_off", {})[sym] = (now + timedelta(days=UNCERTAIN_DAYS)).isoformat()
@@ -662,6 +668,8 @@ def buy_now(rows: list[dict], live: Book, now: datetime, n: int = BUY_PER_RUN, m
                                  "horizon_days": max(5, min(60, r["horizon_days"])), "ts": now.isoformat(),
                                  "expires": (now + timedelta(hours=20)).isoformat(), "thesis": r["thesis"],
                                  "theme": r["theme"], "confidence": r["confidence"], "now": True})
+        live.log("trades.jsonl", {"ts": now.isoformat(), "kind": "queue", "symbol": sym, "confidence": r["confidence"],
+                                  "why": (r.get("thesis") or "")[:100]})
         picked.append(sym)
     live.save()
     return picked
@@ -1151,8 +1159,21 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                     Book(folder, cfg.usdkrw).step(now)            # 가상 장부는 정규장에서만
                     if live:                                      # 실계좌: 정규장에서만 사고팖 (시간외 주문은 체결 확인이 안 돼 중복 매수가 났음)
                         live.step(now)
+            try:
+                lv = live_book(live_cfg_fn) if live_cfg_fn else None
+                nxt = next_run_kst(now)
+                where = {"regular": "정규장 · 1분마다 사고팔기 점검", "pre": "프리장 · 추천만 (매수는 정규장)",
+                         "post": "애프터장 · 추천만 (매수는 정규장)"}.get(sess, "장 쉬는 시간")
+                beat(cfg.data_dir, "us", f"{where} · AI 보유 {len(lv.s['positions']) if lv else 0} · 주문 대기 "
+                     f"{len(lv.s['orders']) if lv else 0}" + (f" · 다음 추천 {nxt:%m/%d %H:%M}" if nxt else ""))
+            except Exception:
+                pass
         except Exception as e:
             log.info("AI 발굴 루프 오류: %s", e)
+            try:
+                beat(cfg_fn().data_dir, "us", f"오류: {e}"[:150])
+            except Exception:
+                pass
         stop.wait(every)
 
 
@@ -1439,6 +1460,22 @@ def _save_news_state(folder: str, st: dict) -> None:
     os.replace(tmp, os.path.join(folder, "news_state.json"))
 
 
+def beat(data_dir: str, name: str, msg: str) -> None:
+    """스레드가 살아 있고 지금 뭘 하는지 화면에 보이도록 (data/discover/heartbeat.json)."""
+    path = os.path.join(data_dir, "discover", "heartbeat.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            hb = json.load(f)
+    except (FileNotFoundError, ValueError):
+        hb = {}
+    hb[name] = {"ts": time.time(), "msg": msg}
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(hb, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
 def _log(folder: str, name: str, row: dict) -> None:
     with open(os.path.join(folder, name), "a", encoding="utf-8") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -1529,6 +1566,16 @@ def news_loop(cfg_fn, stop: threading.Event, live_cfg_fn=None, every: float = NE
                 r = news_step(cfg, folder, lambda: (Book(folder, cfg.usdkrw), live_book(live_cfg_fn) if live_cfg_fn else None), now)
                 if r and r["alert"]["is_event"]:
                     log.info("속보: %s → 매수 %s", r["alert"]["headline"], ", ".join(r["bought"]) or "없음")
+                ds = news_state(folder).get("today") or {}
+                beat(cfg.data_dir, "news", f"{NEWS_EVERY}초마다 확인 중 · 오늘 새 제목 {ds.get('heads', 0)}개 · AI 판단 {ds.get('judged', 0)}번"
+                     + (f" · 방금: {'사건! ' + r['alert']['headline'][:60] if r['alert']['is_event'] else '사건 아님'}" if r else " · 방금: 새 제목 없음"))
+            else:
+                beat(cfg.data_dir, "news", "미국장 시간 아님 · 대기 (한국 18:00 ~ 다음날 10:00 감시)"
+                     if os.environ.get("ANTHROPIC_API_KEY") else "Claude API 키 없음 · 꺼짐")
         except Exception as e:
             log.info("속보 감시 실패: %s", e)
+            try:
+                beat(cfg_fn().data_dir, "news", f"실패: {e}"[:150])
+            except Exception:
+                pass
         stop.wait(max(1.0, every - (time.time() - t0)))

@@ -951,14 +951,22 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
     u2, n2 = discover.month_cost(os.path.join(cfg.data_dir, "discover_kr"), cfg.model)   # 국내 추천도 합산
     usd, n = usd + u2, n + n2
     pk.append(f"<div class=note style='text-align:center;margin-top:20px'>Claude 사용료 이번 달 약 ${usd:.2f} ({usd * fx:,.0f}원) · {n}회</div>")
-    view = "picks" if view == "picks" else "me"
+    view = view if view in ("picks", "log") else "me"
+    if view == "log":
+        try:
+            pk = [render_log(cfg, token)]
+        except Exception as ex:
+            log.warning("기록 화면 오류: %s", ex)
+            pk = [f"<p>기록을 읽지 못했어요: {e(str(ex))}</p>"]
     try:
         krh = render_kr(cfg, lc, view)
     except Exception as ex:                           # 국내 쪽 오류가 있어도 화면 전체는 보이게
         log.warning("국내 화면 오류: %s", ex)
         krh = ""
-    (out if view == "me" else pk).insert(1 if view == "me" else 0, krh)
-    nav = "".join(f"<a{' class=on' if v == view else ''} href='/?k={e(token)}&view={v}'>{t}</a>" for v, t in (("me", "내 현황"), ("picks", "AI 추천")))
+    if view != "log":
+        (out if view == "me" else pk).insert(1 if view == "me" else 0, krh)
+    nav = "".join(f"<a{' class=on' if v == view else ''} href='/?k={e(token)}&view={v}'>{t}</a>"
+                  for v, t in (("me", "내 현황"), ("picks", "AI 추천"), ("log", "기록")))
     nxt = discover.next_run_kst(now.astimezone(ET))
     return ("<!doctype html><html lang=ko><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
             "<meta http-equiv=refresh content=120><meta name=referrer content=no-referrer><title>AI 투자</title>"
@@ -966,6 +974,121 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
             + (f" · 다음 추천 {nxt:%H:%M}" if nxt else "") + "</span></header>"
             + f"<nav>{nav}</nav>" + "".join(out if view == "me" else pk) + "</main>"
             + (REFRESH_JS if refresh and view == "me" else ""))
+
+
+def _tail(path: str, n: int = 400) -> list[dict]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.readlines()[-n:]
+    except FileNotFoundError:
+        return []
+    out = []
+    for ln in lines:
+        try:
+            out.append(json.loads(ln))
+        except ValueError:
+            pass
+    return out
+
+
+def activity_log(data_dir: str, n: int = 200) -> list[dict]:
+    """미국·국내의 추천·속보 판단·주문·매수·매도·막힘을 한 줄씩 시간순(최신 먼저)으로. [{t, mk, kind, text, tone}]"""
+    rows = []
+
+    def add(ts, mk, kind, text, tone=""):
+        try:
+            t = datetime.fromisoformat(ts) if isinstance(ts, str) else datetime.fromtimestamp(ts, KST)
+        except (TypeError, ValueError):
+            return
+        rows.append({"t": t.astimezone(KST), "mk": mk, "kind": kind, "text": text, "tone": tone})
+    for mk, sub in (("미국", "discover"), ("국내", "discover_kr")):
+        for r in _tail(os.path.join(data_dir, sub, "picks.jsonl"), 60):
+            if r.get("error"):
+                add(r["ts"], mk, "추천 실패", r["error"][:160], "loss")
+                continue
+            ps = r.get("picks") or []
+            ok = [p for p in ps if p.get("ok")]
+            cost = (r.get("usage") or {}).get("usd")
+            add(r["ts"], mk, "AI 추천", f"후보 {len(ps)}개 · 시세 확인 통과 {len(ok)}개 ("
+                + ", ".join(f"{p['symbol']} {p.get('confidence', 0):.0%}" for p in ok[:5]) + ")"
+                + (f" · 비용 ${cost:.3f}" if cost else "") + (f" · {str(r.get('note') or '')[:80]}" if r.get("note") else ""))
+    alerts = 0
+    for r in reversed(_tail(os.path.join(data_dir, "discover", "news.jsonl"), 400)):
+        if r.get("kind") == "event":
+            add(r["ts"], "미국", "속보 사건", f"{r.get('headline', '')[:90]} → 후보 {', '.join(r.get('picks') or []) or '없음'}"
+                f" · 매수 {', '.join(r.get('bought') or []) or '안 함'}", "win" if r.get("bought") else "")
+        elif r.get("kind") == "alert" and alerts < 40:
+            alerts += 1
+            add(r["ts"], "미국", "속보 판단", f"새 제목 {r.get('n_heads', 0)}개 → "
+                + (f"사건 (확신 {r.get('confidence', 0):.0%}): {r.get('headline', '')[:70]}" if r.get("is_event") else "사건 아님")
+                + (f" · {r['sec']:.0f}초" if r.get("sec") is not None else ""), "mut")
+    K = {"queue": ("매수 대기", "", lambda r: f"{r['symbol']} 지금 가격 근처로 사기 대기 (확신 {r.get('confidence', 0):.0%}) {r.get('why', '')[:60]}"),
+         "buy": ("매수", "win", lambda r: f"{r['symbol']} {r['qty']}주 @ {r['price']:,.2f}" + (f" ({r['note']})" if r.get("note") else "")),
+         "sell": ("매도", "", lambda r: f"{r['symbol']} {r['qty']}주 @ {r['price']:,.2f} · {r.get('why', '')} · {r.get('pnl_pct', 0):+.1f}%"),
+         "sell_part": ("일부 매도", "", lambda r: f"{r['symbol']} {r['qty']}주 @ {r['price']:,.2f} · {r.get('why') or r.get('note') or ''}"),
+         "block": ("못 삼", "loss", lambda r: f"{r['symbol']} · {r.get('why', '')}"),
+         "fail": ("주문 실패", "loss", lambda r: f"{r['symbol']} {r.get('qty', '')}주 · {r.get('why', '')}"),
+         "skip": ("건너뜀", "mut", lambda r: f"{r['symbol']} · {r.get('why', '')}"),
+         "give_up": ("포기", "mut", lambda r: f"{r['symbol']} · 3번 실패"),
+         "expire": ("기한 끝", "mut", lambda r: f"{r['symbol']} 매수 대기 취소 (기한 지남)"),
+         "review": ("목표 도달", "", lambda r: f"{r['symbol']} @ {r['price']:,.2f} → AI: "
+                    + {"hold": "계속 보유", "sell_half": "절반 매도", "sell_all": "전부 매도"}.get(r.get("action"), r.get("action", ""))
+                    + f" · {r.get('reason', '')[:80]}"),
+         "review_fail": ("판단 실패", "loss", lambda r: f"{r['symbol']} · {r.get('err', '')}")}
+    for mk, sub in (("미국", "discover_live"), ("국내", "discover_kr_live")):
+        for r in _tail(os.path.join(data_dir, sub, "trades.jsonl"), 300):
+            k = K.get(r.get("kind"))
+            if k:
+                try:
+                    add(r["ts"], mk, k[0], k[2](r), k[1])
+                except (KeyError, TypeError, ValueError):
+                    pass
+    rows.sort(key=lambda x: x["t"], reverse=True)
+    return rows[:n]
+
+
+def render_log(cfg, token: str) -> str:
+    """기록 탭: 지금 각 일꾼이 뭘 하는지(살아 있는지) + 일정 + 최근 활동 전부."""
+    from . import discover, discover_kr
+    e = html.escape
+    now = datetime.now(KST)
+    try:
+        with open(os.path.join(cfg.data_dir, "discover", "heartbeat.json"), encoding="utf-8") as f:
+            hb = json.load(f)
+    except (FileNotFoundError, ValueError):
+        hb = {}
+    beats = ""
+    for k, name in (("us", "미국 추천·매매"), ("news", "미국 속보 감시"), ("kr", "국내 추천·매매")):
+        b = hb.get(k)
+        if not b:
+            beats += f"<div class=it><div class=l><b>{name}</b><div class=s>아직 기록 없음 (서버가 새 버전으로 바뀌는 중일 수 있음)</div></div><div class=r><span class=bd>?</span></div></div>"
+            continue
+        age = time.time() - b["ts"]
+        ok = age < (180 if k != "news" else 120)
+        beats += (f"<div class=it><div class=l><b>{name}</b><div class=s>{e(b['msg'])}</div></div><div class=r>"
+                  f"<span class='bd {'win' if ok else 'loss'}'>{'동작 중' if ok else '멈춤?'} · {int(age)}초 전</span></div></div>")
+    nu, nk = discover.next_run_kst(market_hours.now_et()), discover_kr.next_run(now)
+    sched = ("<div class=s style='line-height:1.7'>"
+             "<b>미국 추천</b> (웹 검색, 하루 10번): 한국 21:00 · 22:45 · 23:45 · 00:45 · 01:45 · 02:45 · 03:45 · 04:45 · 05:30 · 06:30 (겨울 기준)"
+             + (f" → 다음 {nu:%m/%d %H:%M}" if nu else "") + "<br>"
+             f"<b>미국 속보</b>: 한국 18:00 ~ 다음날 10:00, {discover.NEWS_EVERY}초마다 뉴스 제목 확인 → 새 제목 있으면 AI 판단<br>"
+             "<b>미국 매수·매도</b>: 정규장(한국 23:30 ~ 06:00)에 1분마다. 프리·애프터장에 나온 추천은 대기했다가 정규장에 삼<br>"
+             "<b>국내 추천</b> (웹 검색, 하루 7번): 08:20 · 09:30 · 10:30 · 11:30 · 12:30 · 13:30 · 14:30"
+             + (f" → 다음 {nk:%m/%d %H:%M}" if nk else "") + "<br>"
+             "<b>국내 매수·매도</b>: 09:00 ~ 15:20 에 1분마다</div>")
+    rows = activity_log(cfg.data_dir)
+    items, day = [], None
+    for r in rows:
+        d = r["t"].strftime("%m/%d (%a)")
+        if d != day:
+            day = d
+            items.append(f"<div class=it><b>{d}</b></div>")
+        items.append(f"<div class=it><div class=l><span class=s>{r['t']:%H:%M:%S}</span> <span class=bd>{r['mk']}</span> "
+                     f"<span class='bd {r['tone']}'>{e(r['kind'])}</span><div class=s>{e(r['text'])}</div></div></div>")
+    return (f"<h2>지금 상태</h2><section class='card lst'>{beats}</section>"
+            f"<h2>일정</h2><section class=card>{sched}</section>"
+            f"<h2>최근 활동 {len(rows)}줄</h2><section class='card lst'>"
+            + ("".join(items) or "<div class=it><span class=s>아직 기록 없음</span></div>") + "</section>")
 
 
 def render_kr(cfg, lc, view: str) -> str:
@@ -1038,7 +1161,7 @@ def render_kr(cfg, lc, view: str) -> str:
                    + "</div>" for r in runs if datetime.fromisoformat(r["ts"]).astimezone(KST).date() == today)
     nxt = discover_kr.next_run(datetime.now(KST))
     head = "국내 추천" + (f" · {datetime.fromisoformat(last['ts']).astimezone(KST):%m/%d %H:%M}" if last else "")
-    sub = f"<p class=s>장 전 08:20 · 11:00 · 13:30 (한국) 추천" + (f" · 다음 {nxt:%m/%d %H:%M}" if nxt else "") \
+    sub = f"<p class=s>장 전 08:20 + 장중 한 시간마다 (한국) 추천" + (f" · 다음 {nxt:%m/%d %H:%M}" if nxt else "") \
         + (" · 실매매 켜짐" if on else " · 추천만") + "</p>" + (f"<section class=card>{log_}</section>" if log_ else "")
     items = []
     for p in sorted((last or {}).get("picks", []), key=lambda x: -x.get("confidence", 0)):

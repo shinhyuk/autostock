@@ -1923,8 +1923,8 @@ def test_discover_filters_picks_and_paper_trades(tmp_path):
 
 def test_discover_schedule_skips_holidays():
     from autostock import discover as dc
-    assert dc.due(datetime(2026, 11, 30, 7, 35, tzinfo=ET), "") == "2026-11-30 07:30"
-    assert dc.due(datetime(2026, 11, 30, 7, 35, tzinfo=ET), "2026-11-30 07:30") == ""          # 같은 회차 한 번만
+    assert dc.due(datetime(2026, 11, 30, 7, 35, tzinfo=ET), "") == "2026-11-30 07:00"
+    assert dc.due(datetime(2026, 11, 30, 7, 35, tzinfo=ET), "2026-11-30 07:00") == ""          # 같은 회차 한 번만
     assert dc.due(datetime(2026, 11, 30, 16, 40, tzinfo=ET), "2026-11-30 13:30") == "2026-11-30 16:30"
     assert dc.due(datetime(2026, 11, 26, 7, 35, tzinfo=ET), "") == ""                          # 추수감사절
     assert dc.due(datetime(2026, 11, 28, 7, 35, tzinfo=ET), "") == ""                          # 토요일
@@ -2154,7 +2154,7 @@ def test_seed_from_recent_buys_best_recent_picks_at_current_price(tmp_path):
     assert live.s["orders"][0]["buy_below"] == round(5.5 * 1.03, 4)
     assert dc.seed_from_recent(str(folder), live, now, q) == []    # 이미 주문이 있으면 다시 안 걺
     nxt = dc.next_run_kst(datetime(2026, 12, 4, 17, 0, tzinfo=ET))   # 금요일 오후 → 다음 회차는 월요일 07:30 ET
-    assert nxt.strftime("%m-%d %H:%M") == "12-07 21:30"
+    assert nxt.strftime("%m-%d %H:%M") == "12-07 21:00"
 
 
 def test_trader_failure_reason_shown_on_order(tmp_path):
@@ -2601,3 +2601,26 @@ def test_expired_order_not_bought(tmp_path):
                           "expires": "2026-12-05T14:05:00-05:00", "thesis": "t", "theme": "속보", "confidence": .8})
     b.step(now, lambda *a, **k: {"meta": {}, "bars": [(now.timestamp(), 47, 47, 47, 47, 1)]})
     assert calls == [] and b.s["orders"] == []
+
+
+def test_activity_log_tab(tmp_path):
+    import json as _j
+    from types import SimpleNamespace as N
+    from autostock import web, discover as dc
+    d = tmp_path
+    for sub in ("discover", "discover_kr", "discover_live", "discover_kr_live"):
+        (d / sub).mkdir()
+    (d / "discover" / "picks.jsonl").write_text(_j.dumps({"ts": "2026-12-07T09:45:00-05:00", "note": "AI 전력", "usage": {"usd": 0.08},
+        "picks": [{"symbol": "AAA", "ok": True, "confidence": .7}, {"symbol": "BBB", "ok": False}]}) + "\n"
+        + _j.dumps({"ts": "2026-12-07T10:45:00-05:00", "error": "APIError: 529"}) + "\n")
+    (d / "discover" / "news.jsonl").write_text(_j.dumps({"ts": "2026-12-07T09:50:00-05:00", "kind": "alert", "n_heads": 4, "is_event": False, "sec": 3}) + "\n")
+    (d / "discover_live" / "trades.jsonl").write_text(
+        _j.dumps({"ts": "2026-12-07T09:46:00-05:00", "kind": "queue", "symbol": "AAA", "confidence": .7, "why": "x"}) + "\n"
+        + _j.dumps({"ts": "2026-12-07T09:47:00-05:00", "kind": "block", "symbol": "AAA", "why": "주문 가능한 돈 없음"}) + "\n")
+    (d / "discover_kr_live" / "trades.jsonl").write_text(_j.dumps({"ts": "2026-12-07T10:00:00+09:00", "kind": "buy", "symbol": "123456", "qty": 3, "price": 50000}) + "\n")
+    dc.beat(str(d), "us", "정규장 · 1분마다")
+    rows = web.activity_log(str(d))
+    kinds = [r["kind"] for r in rows]
+    assert kinds[:5] == ["추천 실패", "속보 판단", "못 삼", "매수 대기", "AI 추천"] and "매수" in kinds
+    page = web.render_log(N(data_dir=str(d)), "t")
+    assert "동작 중" in page and "주문 가능한 돈 없음" in page and "APIError" in page and "123456" in page
