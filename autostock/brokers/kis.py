@@ -502,6 +502,16 @@ class KISDomesticBroker:
         return {"deposit": _num(o.get("dnca_tot_amt")), "d2": _num(o.get("prvs_rcdl_excc_amt")),
                 "stock": _num(o.get("scts_evlu_amt")), "total": _num(o.get("tot_evlu_amt"))}
 
+    def name(self, code: str) -> str:
+        """종목코드 → 한글 종목명 (주식기본조회 CTPF1002R). 없는 코드면 빈 문자열."""
+        try:
+            j = self.c.call("GET", "/uapi/domestic-stock/v1/quotations/search-stock-info", "CTPF1002R",
+                            {"PRDT_TYPE_CD": "300", "PDNO": code})
+        except KISError:
+            return ""
+        o = j.get("output") or {}
+        return (o.get("prdt_abrv_name") or o.get("prdt_name") or "").strip()
+
     def buying_power(self, code: str, price: float) -> float | None:
         """미수 없이 살 수 있는 금액(원). 시장가 기준."""
         j = self.c.call("GET", "/uapi/domestic-stock/v1/trading/inquire-psbl-order", self.v + "TTC8908R",

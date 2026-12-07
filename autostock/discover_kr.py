@@ -43,7 +43,9 @@ SYSTEM = """\
 - 뒤쫓아 사지 말 것: buy_below 는 지금 가격 이하의 '저점' 가격(원). 상한가 근처까지 이미 오른 종목은 제외
 - stop 은 buy_below 보다 낮게, target 은 buy_below 보다 높게 (원). 근거 없는 큰 목표 금지
 - 이미 보유·대기 중인 종목은 다시 추천하지 말 것
-- 근거(thesis)는 한국어 두세 문장, 어떤 뉴스·공시에 근거했는지 포함"""
+- 근거(thesis)는 한국어 두세 문장, 어떤 뉴스·공시에 근거했는지 포함
+- 검색은 뉴스·공시 확인에만 쓰세요. 현재가를 찾으려고 검색하지 마세요: 가격(buy_below·stop·target)은 아는 범위에서 대략 적으면
+  되고, 서버가 실제 시세로 다시 맞춥니다. 종목코드(6자리)만은 정확해야 합니다."""
 
 
 class KRPick(BaseModel):
@@ -176,6 +178,26 @@ def trader(broker):
     return trade
 
 
+def _norm(n: str) -> str:
+    return re.sub(r"[\s()㈜·.,]|주식회사|우$", "", n or "").lower()
+
+
+def verify_names(rows: list[dict], name_fn) -> list[dict]:
+    """AI 가 적은 종목코드가 그 회사가 맞는지 증권사 종목명으로 확인 (코드를 잘못 알면 엉뚱한 종목을 사게 됨).
+    이름이 서로 안 겹치면 hard='name' 으로 빼고, 확인을 못 하면(조회 실패) 안전하게 뺀다."""
+    out = []
+    for r in rows:
+        want = _norm(r.get("name", ""))
+        try:
+            got = _norm(name_fn(r["symbol"]))
+        except Exception:
+            got = ""
+        if not got or not want or not (want in got or got in want or want[:3] == got[:3]):
+            r = {**r, "hard": "name", "why": f"종목코드·이름 불일치 ({r.get('name', '')} ↔ {got or '없음'})"}
+        out.append(r)
+    return out
+
+
 def enabled(lc) -> bool:
     return bool(getattr(lc, "discover_kr_live", False) and lc.kis_real.ok and len(lc.kis_real.account_no) == 8)
 
@@ -221,12 +243,13 @@ def loop(cfg_fn, stop: threading.Event, every: float = 60, live_cfg_fn=None) -> 
             if key:
                 folder = book.dir
                 try:
-                    picks, usage = us.ask_claude(cfg.model, ctx, system=SYSTEM, fmt=KRPicks)
+                    picks, usage = us.ask_claude(cfg.model, ctx, system=SYSTEM, fmt=KRPicks, max_uses=12)
                     picks = normalize(picks)
                     with us.LOCK:
                         rows = paper_book(cfg).add_picks(picks, usage, now, chart)
                         live = live_book(live_cfg_fn) if live_cfg_fn else None
                         if live:
+                            rows = verify_names(rows, _live["broker"].name)
                             got = us.buy_now(rows, live, now)
                             log.info("국내 AI 실매수 대기 등록: %s", ", ".join(got) or "없음")
                     log.info("국내 AI 발굴 %s: 후보 %d개, 통과 %d개, 비용 약 $%.3f", key, len(rows), sum(r["ok"] for r in rows),
@@ -280,4 +303,129 @@ def next_run(now: datetime) -> datetime | None:
     return None
 
 
-_ = time  # noqa
+# ── 국내 속보 감시: 07:30~15:20 (장 전 뉴스도 봄, 매수는 09:00 부터) 20초마다 ──
+KR_WORDS = re.compile(r"수주|공급계약|단일판매|계약 체결|체결|무상증자|자사주|자기주식|소각|합병|인수|M&A|임상|품목허가|허가|승인|"
+                      r"FDA|특허|최대|흑자|어닝|실적|상한가|급등|특징주|정부|정책|예산|규제|국책|방산|원전|반도체|AI|로봇|이차전지|"
+                      r"수출|협약|MOU|선정|낙찰|공개매수|최대주주")
+FEEDS = (
+    ("DART 공시", "https://dart.fss.or.kr/api/todayRSS.xml", KR_WORDS),
+    ("연합뉴스 경제", "https://www.yna.co.kr/rss/economy.xml", KR_WORDS),
+    ("연합뉴스 마켓", "https://www.yna.co.kr/rss/market.xml", KR_WORDS),
+    ("한국경제 증권", "https://www.hankyung.com/feed/finance", KR_WORDS),
+    ("매일경제 증권", "https://www.mk.co.kr/rss/50200011/", KR_WORDS),
+    ("이데일리 증권", "https://www.edaily.co.kr/rss/stock.xml", KR_WORDS),
+)
+NEWS_FROM = (7, 30)
+
+ALERT_SYSTEM = """\
+당신은 한국 주식(코스피·코스닥) 속보 담당 단타 트레이더입니다. 방금 나온 뉴스·공시 제목(DART 공시·경제 뉴스) 목록을 보고,
+국내 상장 종목을 몇 시간~며칠 동안 크게 움직일 '새로운' 사건(대형 수주·공급계약 공시, 무상증자, 자사주 소각, 인수합병,
+임상 결과·품목허가, 정부 정책·예산의 직접 수혜, 실적 서프라이즈 등)이 있는지 판단하고, 있으면 지금 바로 살 종목을 0~3개 고르세요.
+빨리 사는 게 중요하므로 웹 검색 없이 제목과 알고 있는 지식으로 판단합니다.
+- 이미 며칠 된 이야기, 시황 요약, 의견 기사, 의미 없는 MOU·수상 소식은 사건이 아닙니다. 계약 금액이 매출 대비 작으면 사건이 아닙니다.
+- 고를 종목: 공시한 회사나 직접 수혜 기업만. 상한가 근처까지 이미 오른 종목, 시가총액 상위 10위 초대형주, ETF·스팩 제외.
+- symbol 은 6자리 종목코드 (정확해야 함, 모르면 고르지 말 것).
+- confidence: '몇 시간~며칠 안에 오른다'는 확신 0~1. 애매하면 0.6 미만. 사건이 아니면 is_event=false, picks 는 빈 목록.
+- 모든 설명은 한국어."""
+
+
+class KRFastPick(BaseModel):
+    symbol: str = Field(description="6자리 종목코드")
+    name: str = Field(description="회사 이름")
+    reason: str = Field(description="이 사건으로 왜 오르는지 한 문장 (한국어)")
+    confidence: float = Field(description="확신도 0~1")
+
+
+class KRAlert(BaseModel):
+    is_event: bool = Field(description="새롭고 주가를 크게 움직일 사건이면 true")
+    headline: str = Field(description="가장 중요한 제목 (없으면 빈 문자열)")
+    why: str = Field(description="왜 중요한지 한 문장 (한국어)")
+    confidence: float = Field(description="사건이라는 확신도 0~1")
+    picks: list[KRFastPick] = Field(default_factory=list, description="지금 바로 살 종목 0~3개")
+
+
+def news_watch_on(now: datetime) -> bool:
+    now = now.astimezone(KST)
+    return trading_day(now.date()) and NEWS_FROM <= (now.hour, now.minute) < CLOSE_T
+
+
+def news_step(cfg, folder: str, live_fn, now: datetime, fetch=None, screen=None, quote_fn=chart, atr_fn=None,
+              name_fn=None) -> dict | None:
+    """국내 속보 한 번: 새 제목 → 사건·종목 판단(웹 검색 없이) → 시세 확인 → 실계좌 매수 대기 (장중이면 바로 체결 시도)."""
+    st = us.news_state(folder)
+    srcs = st.setdefault("sources", {})
+    heads = (fetch or (lambda: us.gather_news([], srcs, FEEDS, yahoo=False)))()
+    seen = set(st.get("seen", []))
+    new = list({h["title"]: h for h in heads if h["title"] not in seen}.values())
+    st["seen"] = (st.get("seen", []) + [h["title"] for h in new])[-3000:]
+    st["polled"] = time.time()
+    day = now.astimezone(KST).strftime("%Y-%m-%d")
+    ds = st.get("today") or {}
+    if ds.get("day") != day:
+        ds = {"day": day, "heads": 0, "judged": 0, "fail": 0}
+        st["event_day"], st["event_n"] = day, 0
+    ds["heads"] += len(new)
+    st["today"] = ds
+    us._save_news_state(folder, st)
+    if not new:
+        return None
+    t0 = time.time()
+    try:
+        alert, u1 = (screen or (lambda h: us.screen_news(cfg.model, h, system=ALERT_SYSTEM, fmt=KRAlert, tz=KST, tzname="KST")))(new)
+        ds["judged"] += 1
+        ds.pop("err", None)
+    except Exception as ex:
+        ds["fail"] += 1
+        ds["err"] = str(ex)[:120]
+        us._save_news_state(folder, st)
+        raise
+    us._save_news_state(folder, st)
+    for p in alert.picks:
+        p.symbol = code(p.symbol)
+    us._log(folder, "news.jsonl", {"ts": now.isoformat(), "kind": "alert", "n_heads": len(new), "usage": u1, "is_event": alert.is_event,
+                                   "headline": alert.headline, "confidence": alert.confidence, "sec": round(time.time() - t0, 1)})
+    if not alert.is_event or alert.confidence < 0.55 or not alert.picks or st.get("event_n", 0) >= us.EVENT_MAX_PER_DAY:
+        return {"alert": alert.model_dump(), "bought": []}
+    st["event_n"] = st.get("event_n", 0) + 1
+    us._save_news_state(folder, st)
+    picks = us.event_picks(alert, quote_fn, atr_fn or atr_pct)
+    first = min((h["ts"] for h in new if h["title"] == alert.headline), default=None)
+    with us.LOCK:
+        live = live_fn()
+        rows = [{**p.model_dump(), "last": p.buy_below, "hard": "", "ok": True} for p in picks.picks]
+        bought = []
+        if live:
+            rows = verify_names(rows, (name_fn or _live["broker"].name))
+            bought = us.buy_now(us.chase_guard(rows, quote_fn), live, now, n=3, min_conf=us.FAST_MIN_CONF)
+            if bought and session(now) == "regular":
+                live.step(now, quote_fn)
+    us._log(folder, "news.jsonl", {"ts": now.isoformat(), "kind": "event", "headline": alert.headline, "picks": [r["symbol"] for r in rows],
+                                   "bought": bought, "news_ts": first, "sec": round(time.time() - t0, 1),
+                                   "reasons": {p.symbol: p.thesis for p in picks.picks}})
+    return {"alert": alert.model_dump(), "bought": bought}
+
+
+def news_loop(cfg_fn, stop: threading.Event, live_cfg_fn=None, every: float = us.NEWS_EVERY) -> None:
+    while not stop.is_set():
+        t0 = time.time()
+        try:
+            cfg = cfg_fn()
+            now = datetime.now(KST)
+            folder = os.path.join(cfg.data_dir, "discover_kr")
+            if os.environ.get("ANTHROPIC_API_KEY") and news_watch_on(now):
+                r = news_step(cfg, folder, lambda: live_book(live_cfg_fn) if live_cfg_fn else None, now)
+                if r and r["alert"]["is_event"]:
+                    log.info("국내 속보: %s → 매수 %s", r["alert"]["headline"], ", ".join(r["bought"]) or "없음")
+                ds = us.news_state(folder).get("today") or {}
+                us.beat(cfg.data_dir, "kr_news", f"{us.NEWS_EVERY}초마다 확인 중 · 오늘 새 제목 {ds.get('heads', 0)}개 · AI 판단 {ds.get('judged', 0)}번"
+                        + (f" · 방금: {'사건! ' + r['alert']['headline'][:60] if r['alert']['is_event'] else '사건 아님'}" if r else " · 방금: 새 제목 없음"))
+            else:
+                us.beat(cfg.data_dir, "kr_news", "장 시간 아님 · 대기 (평일 07:30 ~ 15:20 감시)")
+        except Exception as e:
+            log.info("국내 속보 감시 실패: %s", e)
+            try:
+                us.beat(cfg_fn().data_dir, "kr_news", f"실패: {e}"[:150])
+            except Exception:
+                pass
+        stop.wait(max(1.0, every - (time.time() - t0)))
+

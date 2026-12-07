@@ -2117,8 +2117,10 @@ def test_buy_now_picks_top_confidence_and_buys_at_current_price(tmp_path):
                                                             "target": tgt or last * 1.2, "horizon_days": 10, "thesis": "t", "theme": "t"}
     rows = [R("LOW", .4, 10), R("MID", .6, 10), R("TOP", .8, 20), R("TINY", .9, 1.5, hard="price"), R("BAD", .95, 10, stop=11)]
     now = datetime(2026, 12, 4, 7, 31, tzinfo=ET)
-    assert dc.buy_now(rows, live, now) == ["TOP", "MID"]                 # 확신도 순, 최대 2개, 거를 것 거름
-    assert live.s["orders"][0]["buy_below"] == round(20 * 1.03, 4)
+    assert dc.buy_now(rows, live, now) == ["BAD", "TOP", "MID"]          # 확신도 순, 최대 3개, 거를 것 거름 (BAD: 손절가가 틀려 지금가 기준으로 다시 잡음)
+    bad = next(o for o in live.s["orders"] if o["symbol"] == "BAD")
+    assert bad["stop"] < 10 < bad["target"]
+    assert next(o for o in live.s["orders"] if o["symbol"] == "TOP")["buy_below"] == round(20 * 1.03, 4)
     day = int(now.timestamp())
     px = {"TOP": 20.1, "MID": 10.05}
     q = lambda sym, rng="5d", interval="5m": {"meta": {}, "bars": [(day + 60, px.get(sym, 500), px.get(sym, 500) * 1.005, px.get(sym, 500) * 0.995, px.get(sym, 500), 1000)]}
@@ -2150,7 +2152,7 @@ def test_seed_from_recent_buys_best_recent_picks_at_current_price(tmp_path):
     q = lambda sym, rng="5d", interval="5m": {"meta": {}, "bars": [(1, 1, 1, 1, {"AAA": 5.5, "BBB": 9.5, "CCC": 7.1}.get(sym, 5), 1)]}
     live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 5)
     got = dc.seed_from_recent(str(folder), live, now, q)
-    assert got == ["AAA", "CCC"]                                  # BBB 는 지금 가격(9.5)이 목표(9) 위라 안 삼, 확신 낮음·$2 미만·오래된 것 제외
+    assert got == ["AAA", "BBB", "CCC"]                           # BBB 는 지금 가격(9.5)이 목표(9) 위 → 지금가 기준으로 손절·목표 다시 잡고 삼. 확신 낮음·$2 미만·오래된 것 제외
     assert live.s["orders"][0]["buy_below"] == round(5.5 * 1.03, 4)
     assert dc.seed_from_recent(str(folder), live, now, q) == []    # 이미 주문이 있으면 다시 안 걺
     nxt = dc.next_run_kst(datetime(2026, 12, 4, 17, 0, tzinfo=ET))   # 금요일 오후 → 다음 회차는 월요일 07:30 ET
@@ -2624,3 +2626,29 @@ def test_activity_log_tab(tmp_path):
     assert kinds[:5] == ["추천 실패", "속보 판단", "못 삼", "매수 대기", "AI 추천"] and "매수" in kinds
     page = web.render_log(N(data_dir=str(d)), "t")
     assert "동작 중" in page and "주문 가능한 돈 없음" in page and "APIError" in page and "123456" in page
+
+
+def test_kr_verify_names_and_news_step(tmp_path):
+    from datetime import datetime
+    from types import SimpleNamespace as N
+    from autostock import discover as dc, discover_kr as kr
+    rows = kr.verify_names([{"symbol": "111111", "name": "가나전자"}, {"symbol": "222222", "name": "다라중공업"},
+                            {"symbol": "333333", "name": "마바"}],
+                           lambda c: {"111111": "가나전자", "222222": "엉뚱바이오"}.get(c, ""))
+    assert [r.get("hard", "") for r in rows] == ["", "name", "name"]
+    now = datetime(2026, 12, 7, 10, 0, tzinfo=kr.KST)
+    assert kr.news_watch_on(datetime(2026, 12, 7, 7, 40, tzinfo=kr.KST)) and not kr.news_watch_on(datetime(2026, 12, 7, 15, 30, tzinfo=kr.KST))
+    calls = []
+    live = dc.Book(str(tmp_path / "live"), 1.0, 1e12, dc.ALL_CASH_FRAC, 8, lambda s_, y, q, r: calls.append((s_, y, q)) or (q, r),
+                   rules=True, atr_fn=lambda s_: 0.05, market="kr", account_fn=lambda: {"holdings": [], "open": []},
+                   cash_fn=lambda s_, p: 5_000_000)
+    heads = [{"ts": now.timestamp(), "publisher": "DART 공시", "title": "[코스닥]가나전자 - 단일판매ㆍ공급계약체결", "tickers": []}]
+    alert = kr.KRAlert(is_event=True, headline=heads[0]["title"], why="매출 50% 규모 수주", confidence=.8,
+                       picks=[kr.KRFastPick(symbol="111111", name="가나전자", reason="대형 수주", confidence=.8),
+                              kr.KRFastPick(symbol="222222", name="다라중공업", reason="x", confidence=.9)])
+    q = lambda sym, rng="5d", interval="5m", prepost=False: {"meta": {"chartPreviousClose": 10000}, "bars": [(now.timestamp(), 10500, 10500, 10500, 10500, 1)]}
+    r = kr.news_step(N(model="m"), str(tmp_path / "kr"), lambda: live, now, fetch=lambda: heads, screen=lambda h: (alert, {}),
+                     quote_fn=q, atr_fn=lambda s_: 0.05, name_fn=lambda c: {"111111": "가나전자", "222222": "엉뚱바이오"}.get(c, ""))
+    assert r["bought"] == ["111111"] and calls and calls[0][:2] == ("buy", "111111")   # 이름 안 맞는 222222 는 안 삼
+    assert kr.news_step(N(model="m"), str(tmp_path / "kr"), lambda: live, now, fetch=lambda: heads, screen=None) is None   # 같은 제목 다시 안 봄
+    assert dc._ts("2026.12.07 09:00") == datetime(2026, 12, 7, 9, 0, tzinfo=kr.KST).timestamp()

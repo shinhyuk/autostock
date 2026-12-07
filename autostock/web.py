@@ -991,6 +991,16 @@ def _tail(path: str, n: int = 400) -> list[dict]:
     return out
 
 
+def _news_row(add, mk, r, alerts_ok):
+    if r.get("kind") == "event":
+        add(r["ts"], mk, "속보 사건", f"{r.get('headline', '')[:90]} → 후보 {', '.join(r.get('picks') or []) or '없음'}"
+            f" · 매수 {', '.join(r.get('bought') or []) or '안 함'}", "win" if r.get("bought") else "")
+    elif r.get("kind") == "alert" and alerts_ok:
+        add(r["ts"], mk, "속보 판단", f"새 제목 {r.get('n_heads', 0)}개 → "
+            + (f"사건 (확신 {r.get('confidence', 0):.0%}): {r.get('headline', '')[:70]}" if r.get("is_event") else "사건 아님")
+            + (f" · {r['sec']:.0f}초" if r.get("sec") is not None else ""), "mut")
+
+
 def activity_log(data_dir: str, n: int = 200) -> list[dict]:
     """미국·국내의 추천·속보 판단·주문·매수·매도·막힘을 한 줄씩 시간순(최신 먼저)으로. [{t, mk, kind, text, tone}]"""
     rows = []
@@ -1009,19 +1019,16 @@ def activity_log(data_dir: str, n: int = 200) -> list[dict]:
             ps = r.get("picks") or []
             ok = [p for p in ps if p.get("ok")]
             cost = (r.get("usage") or {}).get("usd")
+            bad = [p for p in ps if not p.get("ok")]
             add(r["ts"], mk, "AI 추천", f"후보 {len(ps)}개 · 시세 확인 통과 {len(ok)}개 ("
                 + ", ".join(f"{p['symbol']} {p.get('confidence', 0):.0%}" for p in ok[:5]) + ")"
+                + (" · 못 통과: " + ", ".join(f"{p['symbol']}({str(p.get('why') or '')[:30]})" for p in bad[:5]) if bad else "")
                 + (f" · 비용 ${cost:.3f}" if cost else "") + (f" · {str(r.get('note') or '')[:80]}" if r.get("note") else ""))
-    alerts = 0
-    for r in reversed(_tail(os.path.join(data_dir, "discover", "news.jsonl"), 400)):
-        if r.get("kind") == "event":
-            add(r["ts"], "미국", "속보 사건", f"{r.get('headline', '')[:90]} → 후보 {', '.join(r.get('picks') or []) or '없음'}"
-                f" · 매수 {', '.join(r.get('bought') or []) or '안 함'}", "win" if r.get("bought") else "")
-        elif r.get("kind") == "alert" and alerts < 40:
-            alerts += 1
-            add(r["ts"], "미국", "속보 판단", f"새 제목 {r.get('n_heads', 0)}개 → "
-                + (f"사건 (확신 {r.get('confidence', 0):.0%}): {r.get('headline', '')[:70]}" if r.get("is_event") else "사건 아님")
-                + (f" · {r['sec']:.0f}초" if r.get("sec") is not None else ""), "mut")
+    for mk_, sub_ in (("미국", "discover"), ("국내", "discover_kr")):
+        alerts = 0
+        for r in reversed(_tail(os.path.join(data_dir, sub_, "news.jsonl"), 400)):
+            _news_row(add, mk_, r, alerts < 40)
+            alerts += r.get("kind") == "alert"
     K = {"queue": ("매수 대기", "", lambda r: f"{r['symbol']} 지금 가격 근처로 사기 대기 (확신 {r.get('confidence', 0):.0%}) {r.get('why', '')[:60]}"),
          "buy": ("매수", "win", lambda r: f"{r['symbol']} {r['qty']}주 @ {r['price']:,.2f}" + (f" ({r['note']})" if r.get("note") else "")),
          "sell": ("매도", "", lambda r: f"{r['symbol']} {r['qty']}주 @ {r['price']:,.2f} · {r.get('why', '')} · {r.get('pnl_pct', 0):+.1f}%"),
@@ -1058,13 +1065,13 @@ def render_log(cfg, token: str) -> str:
     except (FileNotFoundError, ValueError):
         hb = {}
     beats = ""
-    for k, name in (("us", "미국 추천·매매"), ("news", "미국 속보 감시"), ("kr", "국내 추천·매매")):
+    for k, name in (("us", "미국 추천·매매"), ("news", "미국 속보 감시"), ("kr", "국내 추천·매매"), ("kr_news", "국내 속보 감시")):
         b = hb.get(k)
         if not b:
             beats += f"<div class=it><div class=l><b>{name}</b><div class=s>아직 기록 없음 (서버가 새 버전으로 바뀌는 중일 수 있음)</div></div><div class=r><span class=bd>?</span></div></div>"
             continue
         age = time.time() - b["ts"]
-        ok = age < (180 if k != "news" else 120)
+        ok = age < (120 if "news" in k else 180)
         beats += (f"<div class=it><div class=l><b>{name}</b><div class=s>{e(b['msg'])}</div></div><div class=r>"
                   f"<span class='bd {'win' if ok else 'loss'}'>{'동작 중' if ok else '멈춤?'} · {int(age)}초 전</span></div></div>")
     nu, nk = discover.next_run_kst(market_hours.now_et()), discover_kr.next_run(now)
@@ -1075,7 +1082,18 @@ def render_log(cfg, token: str) -> str:
              "<b>미국 매수·매도</b>: 정규장(한국 23:30 ~ 06:00)에 1분마다. 프리·애프터장에 나온 추천은 대기했다가 정규장에 삼<br>"
              "<b>국내 추천</b> (웹 검색, 하루 7번): 08:20 · 09:30 · 10:30 · 11:30 · 12:30 · 13:30 · 14:30"
              + (f" → 다음 {nk:%m/%d %H:%M}" if nk else "") + "<br>"
+             f"<b>국내 속보</b>: 평일 07:30 ~ 15:20, {discover.NEWS_EVERY}초마다 DART 공시·경제 뉴스 제목 확인 → 새 제목 있으면 AI 판단 (장 전 사건은 9시에 삼)<br>"
              "<b>국내 매수·매도</b>: 09:00 ~ 15:20 에 1분마다</div>")
+    srcs = ""
+    for mk, sub in (("미국", "discover"), ("국내", "discover_kr")):
+        sv = (discover.news_state(os.path.join(cfg.data_dir, sub)).get("sources") or {})
+        if sv:
+            okn = sum(1 for v in sv.values() if not v.get("err"))
+            srcs += (f"<details class=more><summary>{mk} 뉴스 출처 {okn}/{len(sv)} 정상 ▾</summary><section class='card lst'>"
+                     + "".join(f"<div class=it><div class=l><b>{e(n_)}</b></div><div class=r>"
+                               + (f"<span class='bd loss'>안 됨 · {e(v['err'])}</span>" if v.get("err") else
+                                  f"<span class=s>최근 {v.get('n', 0)}건 · 볼 것 {v.get('kept', 0)}건</span>") + "</div></div>"
+                               for n_, v in sv.items()) + "</section></details>")
     rows = activity_log(cfg.data_dir)
     items, day = [], None
     for r in rows:
@@ -1086,7 +1104,7 @@ def render_log(cfg, token: str) -> str:
         items.append(f"<div class=it><div class=l><span class=s>{r['t']:%H:%M:%S}</span> <span class=bd>{r['mk']}</span> "
                      f"<span class='bd {r['tone']}'>{e(r['kind'])}</span><div class=s>{e(r['text'])}</div></div></div>")
     return (f"<h2>지금 상태</h2><section class='card lst'>{beats}</section>"
-            f"<h2>일정</h2><section class=card>{sched}</section>"
+            f"<h2>일정</h2><section class=card>{sched}</section>{srcs}"
             f"<h2>최근 활동 {len(rows)}줄</h2><section class='card lst'>"
             + ("".join(items) or "<div class=it><span class=s>아직 기록 없음</span></div>") + "</section>")
 
@@ -1577,6 +1595,8 @@ def main() -> int:
                      daemon=True).start()
     from . import discover_kr
     threading.Thread(target=discover_kr.loop, args=(lambda: config.load("paper"), threading.Event(), 60, lambda: config.load("live")),
+                     daemon=True).start()
+    threading.Thread(target=discover_kr.news_loop, args=(lambda: config.load("paper"), threading.Event(), lambda: config.load("live")),
                      daemon=True).start()
     from . import signals as sigbook
     threading.Thread(target=sigbook.labeler, args=(STORE, lambda: config.load().modes, config.load, threading.Event()),

@@ -654,7 +654,13 @@ def mirror(paper: Book, live: Book, since: int) -> None:
 def buy_now(rows: list[dict], live: Book, now: datetime, n: int = BUY_PER_RUN, min_conf: float = MIN_CONF) -> list[str]:
     """이번 회차 추천 중 확신도 높은 순으로 최대 n 개를 '지금 가격 근처'(추천 때 가격 +1% 이하)에 바로 사도록 실계좌 장부에 건다.
     저점을 기다리지 않는다 (좋은 추천일수록 저점을 안 주고 올라가 실제로는 하나도 못 샀음). 다음 회차까지 안 사지면 취소."""
-    cands = [r for r in rows if r.get("last") and not r.get("hard") and r["confidence"] >= min_conf
+    fixed = []
+    for r in rows:                                    # AI 가 가격을 잘못 알았으면(손절<지금<목표 아님) 실제 가격 기준 규칙으로 다시 잡음
+        if r.get("last") and not r.get("hard") and not (r["stop"] < r["last"] < r["target"]):
+            sp = rule_plan(r["last"], None)["stop_pct"]
+            r = {**r, "stop": round(r["last"] * (1 - sp), 4), "target": round(r["last"] * (1 + 2 * sp), 4), "repriced": True}
+        fixed.append(r)
+    cands = [r for r in fixed if r.get("last") and not r.get("hard") and r["confidence"] >= min_conf
              and r["stop"] < r["last"] < r["target"]]
     cands.sort(key=lambda r: -r["confidence"])
     picked = []
@@ -1332,10 +1338,15 @@ def _ts(text: str) -> float | None:
         return parsedate_to_datetime(text).timestamp()
     except (TypeError, ValueError, IndexError):
         pass
-    try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
+    for fmt in (None, "%Y.%m.%d %H:%M:%S", "%Y.%m.%d %H:%M", "%Y-%m-%d %H:%M"):
+        try:
+            d = datetime.fromisoformat(text.replace("Z", "+00:00")) if fmt is None else datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+        if d.tzinfo is None:                              # 시간대가 안 적힌 날짜는 한국 사이트 → 한국 시간
+            d = d.replace(tzinfo=market_hours.KST)
+        return d.timestamp()
+    return None
 
 
 def parse_feed(data: bytes, name: str, now_ts: float, max_age_min: float = NEWS_MAX_AGE_MIN) -> list[dict]:
@@ -1385,7 +1396,7 @@ def news_headlines(queries, timeout: float = 10, max_age_min: float = NEWS_MAX_A
     return out
 
 
-def gather_news(queries, status: dict | None = None, feeds=FEEDS, timeout: float = 8) -> list[dict]:
+def gather_news(queries, status: dict | None = None, feeds=FEEDS, timeout: float = 8, yahoo: bool = True) -> list[dict]:
     """보도자료·백악관 피드와 야후 검색을 한꺼번에(동시에) 받는다. status 에 출처별 마지막 결과를 적는다."""
     from concurrent.futures import ThreadPoolExecutor
     now_ts = time.time()
@@ -1394,17 +1405,18 @@ def gather_news(queries, status: dict | None = None, feeds=FEEDS, timeout: float
         name, url, filt = feed
         try:
             items = parse_feed(_get(url, timeout), name, now_ts)
-            kept = [h for h in items if not filt or WIRE_WORDS.search(h["title"])]
+            rx = filt if hasattr(filt, "search") else (WIRE_WORDS if filt else None)   # True=영어 키워드, 정규식=그걸로
+            kept = [h for h in items if not rx or rx.search(h["title"])]
             return name, kept, {"at": now_ts, "n": len(items), "kept": len(kept), "err": ""}
         except Exception as e:
             return name, [], {"at": now_ts, "n": 0, "kept": 0, "err": type(e).__name__}
 
     with ThreadPoolExecutor(max_workers=len(feeds) + 1) as ex:
-        yf = ex.submit(news_headlines, queries, timeout)
+        yf = ex.submit(news_headlines, queries, timeout) if yahoo else None
         res = list(ex.map(one, feeds))
-        yh = yf.result()
+        yh = yf.result() if yf else []
     out = list(yh)
-    if status is not None:
+    if status is not None and yahoo:
         status["Yahoo 검색"] = {"at": now_ts, "n": len(yh), "kept": len(yh), "err": ""}
     for name, kept, st in res:
         out += kept
@@ -1413,15 +1425,17 @@ def gather_news(queries, status: dict | None = None, feeds=FEEDS, timeout: float
     return out
 
 
-def screen_news(model: str, heads: list[dict], client=None) -> tuple[Alert, dict]:
+def screen_news(model: str, heads: list[dict], client=None, system: str = ALERT_SYSTEM, fmt=None, tz=None,
+                tzname: str = "ET") -> tuple[Alert, dict]:
     """새 제목들 중 사건이 있는지, 있으면 바로 살 종목까지 (웹 검색 없이 한 번에, 몇 초)."""
     import anthropic
     client = client or anthropic.Anthropic(timeout=45.0, max_retries=1)
+    tz = tz or market_hours.ET
     heads = sorted(heads, key=lambda h: -h["ts"])[:60]
-    text = "\n".join(f"- {datetime.fromtimestamp(h['ts'], market_hours.ET):%m-%d %H:%M} ET · {h['publisher']} · {h['title']}"
+    text = "\n".join(f"- {datetime.fromtimestamp(h['ts'], tz):%m-%d %H:%M} {tzname} · {h['publisher']} · {h['title']}"
                      + (f" [{', '.join(h['tickers'])}]" if h.get("tickers") else "") for h in heads)
-    resp = client.messages.parse(model=model, max_tokens=3000, system=ALERT_SYSTEM, output_format=Alert,
-                                 messages=[{"role": "user", "content": f"지금 {market_hours.now_et():%m-%d %H:%M} ET. 방금 나온 뉴스 제목:\n{text}"}])
+    resp = client.messages.parse(model=model, max_tokens=3000, system=system, output_format=fmt or Alert,
+                                 messages=[{"role": "user", "content": f"지금 {datetime.now(tz):%m-%d %H:%M} {tzname}. 방금 나온 뉴스 제목:\n{text}"}])
     if resp.parsed_output is None:
         raise ValueError(f"속보 판단 응답 없음 ({resp.stop_reason})")
     u = {"in": resp.usage.input_tokens or 0, "out": resp.usage.output_tokens or 0, "search": 0, "model": model}
