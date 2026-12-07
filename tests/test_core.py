@@ -2279,7 +2279,7 @@ def test_news_step_event_buys_fast_and_skips_chased(tmp_path):
     heads = [{"ts": now.timestamp(), "publisher": "백악관 행정명령", "title": "Executive order directs federal agencies to upgrade cyber defenses", "tickers": []}]
     FP = lambda s_, c: dc.FastPick(symbol=s_, name=s_, reason="정부 보안 지출 수혜", confidence=c)
     alert = dc.Alert(is_event=True, headline=heads[0]["title"], why="정부 보안 지출 확대", confidence=.8,
-                     picks=[FP("SMALL", .8), FP("HOT", .85), FP("MEH", .6)])
+                     picks=[FP("SMALL", .8), FP("HOT", .85), FP("MEH", .55)])
     t = int(now.timestamp())
     px = {"SMALL": (20.0, 19.0), "HOT": (30.0, 22.0), "MEH": (10.0, 10.0)}   # (지금, 전일 종가): HOT 은 이미 +36%
     def quote(sym, rng="5d", interval="5m", prepost=False):
@@ -2289,7 +2289,7 @@ def test_news_step_event_buys_fast_and_skips_chased(tmp_path):
     r = dc.news_step(cfg, folder, lambda: (book, live), now, fetch=lambda qs: heads, screen=lambda h: (seen.append(h), (alert, {"usd": 0.001}))[1],
                      quote_fn=quote, atr_fn=lambda s_: 0.05)
     assert r["bought"] == ["SMALL"] and ("buy", "SMALL") in calls and "SMALL" in live.s["positions"]   # 기다리지 않고 바로 체결
-    assert "HOT" not in live.s["positions"] and "MEH" not in live.s["positions"]                       # 뒤쫓기 · 확신 0.7 미만
+    assert "HOT" not in live.s["positions"] and "MEH" not in live.s["positions"]                       # 뒤쫓기 · 확신 0.6 미만
     assert live.s["positions"]["SMALL"]["plan"] == "trail"
     assert dc.news_step(cfg, folder, lambda: (book, live), now, fetch=lambda qs: heads, screen=lambda h: (alert, {}), quote_fn=quote) is None   # 같은 제목 다시 안 봄
     assert len(seen) == 1
@@ -2527,8 +2527,8 @@ def test_all_cash_mode_sizes_from_buying_power(tmp_path):
                               "expires": "2099-01-01T00:00:00+00:00", "thesis": "t", "theme": "t", "confidence": .75})
         b.step(now, quote)
         return b
-    calls.clear(); mk("big", 20_000)                 # 장부 예산(약 $714)보다 훨씬 큰 주문 가능 금액 → 그 20% = $4000 → 400주
-    assert calls == [("buy", "AAA", 400)]
+    calls.clear(); mk("big", 20_000)                 # 장부 예산(약 $714)보다 훨씬 큰 주문 가능 금액 → 그 25% = $5000 → 500주
+    assert calls == [("buy", "AAA", 500)]
     calls.clear(); b = mk("none", 0)                 # 주문 가능 금액 없음 → 안 삼
     assert calls == [] and b.s["orders"][0]["err"]
 
@@ -2581,8 +2581,8 @@ def test_kr_live_book_buys_with_won_cash_and_sells(tmp_path):
     b.s["orders"].append({"symbol": "123456", "buy_below": 51_000, "stop": 45_000, "target": 60_000, "horizon_days": 10, "ts": "x",
                           "expires": "2099-01-01T00:00:00+00:00", "thesis": "t", "theme": "t", "confidence": .75})
     b.step(now, quote)
-    # 주문 가능 1,000만원 → 20% × 위험 배수(18%/15%=1.2) = 240만원 → 48주
-    assert calls[0][:2] == ("buy", "123456") and calls[0][2] in (47, 48) and b.s["positions"]["123456"]["entry"] == 50_000
+    # 주문 가능 1,000만원 → 25% × 위험 배수(18%/15%=1.2) = 300만원 → 60주
+    assert calls[0][:2] == ("buy", "123456") and calls[0][2] in (59, 60) and b.s["positions"]["123456"]["entry"] == 50_000
     assert b.s["sent"][0]["ts"].startswith("2026-12-07")                       # 한국 날짜로 기록
     hold.append({"symbol": "123456", "qty": calls[0][2], "avg": 50_000, "last": 40_000})
     calls.clear(); px["v"] = 40_000

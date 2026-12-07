@@ -33,7 +33,7 @@ MAX_POS = 8
 POS_FRAC = 0.10                  # 종목당 자산의 10%
 ORDER_DAYS = 3                   # 매수 대기 주문 유효 기간(거래일 근사: 달력 4일)
 RUN_AT_ET = ((7, 30), (10, 30), (13, 30), (16, 30))   # 프리마켓 · 정규장 2번 · 애프터마켓 (한국 겨울 21:30 · 00:30 · 03:30 · 06:30)
-BUY_PER_RUN, MIN_CONF = 2, 0.55                          # 회차마다 확신도 높은 순으로 최대 2개를 바로 삼
+BUY_PER_RUN, MIN_CONF = 3, 0.5                           # 회차마다 확신도 높은 순으로 최대 3개를 바로 삼 (12/7 사용자: 공격적으로)
 MODEL_PRICE = {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2.0, 10.0), "claude-opus-5-5": (4.0, 20.0),
                "claude-fable-5-2": (8.0, 40.0)}               # 달러, 입력·출력 100만 토큰당 (Haiku 5.5 는 10만 토큰 이하 요청 기준)
 SEARCH_USD = 10.0 / 1000                                      # 웹 검색 1회
@@ -196,7 +196,7 @@ def rule_plan(entry: float, a: float | None) -> dict:
 
 
 CASH_USE = 0.97               # 주문 가능 금액 중 실제로 쓰는 비율 (수수료·가격 변동 여유)
-ALL_CASH_FRAC = 0.2           # 계좌 현금 전부 모드: 종목당 기준 = (AI 보유 + 주문 가능 현금)의 20% × 위험·확신도 배수
+ALL_CASH_FRAC = 0.25          # 계좌 현금 전부 모드: 종목당 기준 = (AI 보유 + 주문 가능 현금)의 25% × 위험·확신도 배수
 MAX_ONE_FRAC = 0.5             # 실계좌: 한 종목에 예산의 절반 넘게는 안 넣음
 
 
@@ -1254,9 +1254,9 @@ NEWS_ALWAYS = "^GSPC"            # S&P500: 시장 전체 뉴스 — 매번 확�
 NEWS_EVERY = 20                  # 초 (따로 도는 감시 스레드)
 NEWS_PER_POLL = 3                # 한 번에 훑는 야후 검색어 수 (돌아가며 → 같은 검색어는 약 80초마다)
 NEWS_MAX_AGE_MIN = 90            # 이보다 오래된 기사는 속보로 안 봄
-EVENT_MAX_PER_DAY = 6
+EVENT_MAX_PER_DAY = 10
 CHASE_MAX = 0.25                 # 전일 종가보다 이미 25% 넘게 오른 종목은 뒤쫓지 않음 (exits.py: +25%↑ 다음 날 진입은 평균 +0.2%)
-FAST_MIN_CONF = 0.7              # 속보 종목을 바로 사는 확신도
+FAST_MIN_CONF = 0.6              # 속보 종목을 바로 사는 확신도
 FEEDS = (                        # (이름, 주소, 키워드로 거를지) — 보도자료는 하루 수천 건이라 시장을 움직일 만한 말이 있는 것만
     ("PR Newswire", "https://www.prnewswire.com/rss/news-releases-list.rss", True),
     ("GlobeNewswire", "https://www.globenewswire.com/RssFeed/orgclass/1/feedTitle/GlobeNewswire%20-%20News%20about%20Public%20Companies", True),
@@ -1497,7 +1497,7 @@ def news_step(cfg, folder: str, books, now: datetime, fetch=None, screen=None, q
     _save_news_state(folder, st)
     _log(folder, "news.jsonl", {"ts": now.isoformat(), "kind": "alert", "n_heads": len(new), "usage": u1, "is_event": alert.is_event,
                                 "headline": alert.headline, "confidence": alert.confidence, "sec": round(time.time() - t0, 1)})
-    if not alert.is_event or alert.confidence < 0.6 or not alert.picks or st["event_n"] >= EVENT_MAX_PER_DAY:
+    if not alert.is_event or alert.confidence < 0.55 or not alert.picks or st["event_n"] >= EVENT_MAX_PER_DAY:
         return {"alert": alert.model_dump(), "bought": []}
     st["event_n"] += 1
     _save_news_state(folder, st)
@@ -1508,7 +1508,7 @@ def news_step(cfg, folder: str, books, now: datetime, fetch=None, screen=None, q
         rows = book.add_picks(picks, {"usd": 0}, now, quote_fn)
         bought = []
         if live:
-            bought = buy_now(chase_guard(rows, quote_fn), live, now, n=2, min_conf=FAST_MIN_CONF)
+            bought = buy_now(chase_guard(rows, quote_fn), live, now, n=3, min_conf=FAST_MIN_CONF)
             if bought and tradable(now) == "regular":       # 실계좌 주문은 정규장에서 바로 (시간외 속보는 대기 주문 → 개장 때 판단)
                 live.step(now, lambda sym, rng="5d", interval="5m": quote_fn(sym, rng, interval, prepost=True))
     _log(folder, "news.jsonl", {"ts": now.isoformat(), "kind": "event", "headline": alert.headline, "picks": [r["symbol"] for r in rows],
