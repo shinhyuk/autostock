@@ -864,11 +864,11 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
     polled = nst.get("polled")
     today_ev = [x for x in evs if x["ts"][:10] == datetime.now(ET).strftime("%Y-%m-%d")]
     items = "".join(f"<div class=it><div class=l><b>{e(x['headline'][:90])}</b>"
-                    f"<div class=s>{datetime.fromisoformat(x['ts']).astimezone(KST):%H:%M} · 후보 {e(', '.join(x.get('picks') or []) or '없음')}"
+                    f"<div class=s>{datetime.fromisoformat(x['ts']).astimezone(KST):%m/%d %H:%M} · 후보 {e(', '.join(x.get('picks') or []) or '없음')}"
                     + (f" · {x['sec']:.0f}초 만에 판단" if x.get("sec") is not None else "") + "</div></div>"
                     + "<div class=r>" + ("".join("<span class='bd buy'>" + e(b) + "</span> " for b in x.get("bought") or []) or "<span class=bd>안 삼</span>") + "</div></div>"
                     for x in evs[-5:][::-1])
-    head = (f"속보 감시 · {datetime.fromtimestamp(polled, KST):%H:%M:%S} 확인" if polled
+    head = (f"속보 감시 · {datetime.fromtimestamp(polled, KST):%m/%d %H:%M:%S} 확인" if polled
             else f"속보 감시 · 장 시간에 {discover.NEWS_EVERY}초마다")
     ds = nst.get("today") or {}
     if ds.get("day") != datetime.now(ET).strftime("%Y-%m-%d"):
@@ -1028,11 +1028,18 @@ def render_kr(cfg, lc, view: str) -> str:
                             f"<div class='s {cls(t['pnl_pct'])}'>{t['pnl_pct']:+.1f}%</div></div></div>" for t in sells[::-1][:10])
             out.append(f"<h2>국내 지난 매매</h2><section class='card tl'>{items}</section>")
         return "".join(out)
-    last = next((r for r in discover_kr.recent(cfg, 3)[::-1] if not r.get("error")), None)
+    runs = discover_kr.recent(cfg, 6)
+    last = next((r for r in runs[::-1] if not r.get("error") and r.get("picks")), None)
+    today = datetime.now(KST).date()
+    log_ = "".join(f"<div class=s>{datetime.fromisoformat(r['ts']).astimezone(KST):%H:%M} · "
+                   + (f"<span class='bd loss'>실패</span> {e(r['error'][:140])}" if r.get("error") else
+                      f"후보 {len(r.get('picks') or [])}개 · 통과 {sum(1 for p in r.get('picks') or [] if p.get('ok'))}개"
+                      + (f" · {e(str(r.get('note') or '')[:140])}" if r.get("note") else ""))
+                   + "</div>" for r in runs if datetime.fromisoformat(r["ts"]).astimezone(KST).date() == today)
     nxt = discover_kr.next_run(datetime.now(KST))
     head = "국내 추천" + (f" · {datetime.fromisoformat(last['ts']).astimezone(KST):%m/%d %H:%M}" if last else "")
     sub = f"<p class=s>장 전 08:20 · 11:00 · 13:30 (한국) 추천" + (f" · 다음 {nxt:%m/%d %H:%M}" if nxt else "") \
-        + (" · 실매매 켜짐" if on else " · 추천만") + "</p>"
+        + (" · 실매매 켜짐" if on else " · 추천만") + "</p>" + (f"<section class=card>{log_}</section>" if log_ else "")
     items = []
     for p in sorted((last or {}).get("picks", []), key=lambda x: -x.get("confidence", 0)):
         bd = "<span class=bd>제외</span>" if p.get("hard") or not p.get("ok") else "<span class='bd wait'>후보</span>"

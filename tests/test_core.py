@@ -2588,3 +2588,16 @@ def test_kr_live_book_buys_with_won_cash_and_sells(tmp_path):
     calls.clear(); px["v"] = 40_000
     b.step(now, quote)                                                        # 손절선(15% 아래 = 42,500원) 아래 → 매도
     assert calls[0][:2] == ("sell", "123456") and "123456" not in b.s["positions"]
+
+
+def test_expired_order_not_bought(tmp_path):
+    from datetime import datetime
+    from autostock import discover as dc, market_hours
+    now = datetime(2026, 12, 7, 9, 35, tzinfo=market_hours.ET)
+    calls = []
+    b = dc.Book(str(tmp_path / "x"), 1400, 1_000_000, 0.2, 5, lambda *a: calls.append(a) or (a[2], a[3]), rules=True,
+                atr_fn=lambda s_: 0.05, account_fn=lambda: {"holdings": [], "open": []})
+    b.s["orders"].append({"symbol": "ROIV", "buy_below": 48.44, "stop": 40, "target": 60, "horizon_days": 10, "ts": "x",
+                          "expires": "2026-12-05T14:05:00-05:00", "thesis": "t", "theme": "속보", "confidence": .8})
+    b.step(now, lambda *a, **k: {"meta": {}, "bars": [(now.timestamp(), 47, 47, 47, 47, 1)]})
+    assert calls == [] and b.s["orders"] == []

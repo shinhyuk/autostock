@@ -433,6 +433,10 @@ class Book:
                                                 or any(x.get("res") == "uncertain" for x in self.s.get("sent", []))):
             acct = self._account()
             self.reconcile(acct, now)
+        gone = [o for o in self.s["orders"] if datetime.fromisoformat(o["expires"]) <= now]
+        for o in gone:                                    # 기한 지난 주문은 사기 전에 먼저 지움 (주말 넘긴 속보 주문을 월요일에 사지 않게)
+            self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "expire", "symbol": o["symbol"]})
+        self.s["orders"] = [o for o in self.s["orders"] if o not in gone]
         syms = {o["symbol"] for o in self.s["orders"]} | set(self.s["positions"])
         if self.s.get("bench") is None:
             d = quote_fn("QQQ", "1d", "5m")
