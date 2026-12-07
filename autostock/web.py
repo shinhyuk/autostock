@@ -1041,7 +1041,11 @@ def activity_log(data_dir: str, n: int = 200) -> list[dict]:
          "review": ("목표 도달", "", lambda r: f"{r['symbol']} @ {r['price']:,.2f} → AI: "
                     + {"hold": "계속 보유", "sell_half": "절반 매도", "sell_all": "전부 매도"}.get(r.get("action"), r.get("action", ""))
                     + f" · {r.get('reason', '')[:80]}"),
-         "review_fail": ("판단 실패", "loss", lambda r: f"{r['symbol']} · {r.get('err', '')}")}
+         "review_fail": ("판단 실패", "loss", lambda r: f"{r['symbol']} · {r.get('err', '')}"),
+         "pre_review": ("장전 점검", "", lambda r: f"{r['symbol']} → AI: "
+                        + {"hold": "계속 보유", "sell_half": "개장 후 절반 매도", "sell_all": "개장 후 전부 매도"}.get(r.get("action"), r.get("action", ""))
+                        + f" · {r.get('reason', '')[:80]}"),
+         "news_sell": ("악재 매도", "loss", lambda r: f"{r['symbol']} 전부 매도 결정 · {r.get('reason', '')[:80]}")}
     for mk, sub in (("미국", "discover_live"), ("국내", "discover_kr_live")):
         for r in _tail(os.path.join(data_dir, sub, "trades.jsonl"), 300):
             k = K.get(r.get("kind"))
@@ -1076,13 +1080,13 @@ def render_log(cfg, token: str) -> str:
                   f"<span class='bd {'win' if ok else 'loss'}'>{'동작 중' if ok else '멈춤?'} · {int(age)}초 전</span></div></div>")
     nu, nk = discover.next_run_kst(market_hours.now_et()), discover_kr.next_run(now)
     sched = ("<div class=s style='line-height:1.7'>"
-             "<b>미국 추천</b> (웹 검색, 하루 10번): 한국 21:00 · 22:45 · 23:45 · 00:45 · 01:45 · 02:45 · 03:45 · 04:45 · 05:30 · 06:30 (겨울 기준)"
+             "<b>미국 추천</b> (웹 검색, 하루 1번 · 개장 1시간 전): 한국 22:30 (여름 21:30) — 새로 살 종목 + 보유 종목 오늘 팔지 점검"
              + (f" → 다음 {nu:%m/%d %H:%M}" if nu else "") + "<br>"
-             f"<b>미국 속보</b>: 한국 18:00 ~ 다음날 10:00, {discover.NEWS_EVERY}초마다 뉴스 제목 확인 → 새 제목 있으면 AI 판단<br>"
+             f"<b>미국 속보</b>: 한국 18:00 ~ 다음날 10:00, {discover.NEWS_EVERY}초마다 뉴스 제목 확인 → 호재면 매수, 보유 종목 악재면 매도<br>"
              "<b>미국 매수·매도</b>: 정규장(한국 23:30 ~ 06:00)에 1분마다. 프리·애프터장에 나온 추천은 대기했다가 정규장에 삼<br>"
-             "<b>국내 추천</b> (웹 검색, 하루 7번): 08:20 · 09:30 · 10:30 · 11:30 · 12:30 · 13:30 · 14:30"
+             "<b>국내 추천</b> (웹 검색, 하루 1번 · 개장 1시간 전): 08:00 — 새로 살 종목 + 보유 종목 오늘 팔지 점검"
              + (f" → 다음 {nk:%m/%d %H:%M}" if nk else "") + "<br>"
-             f"<b>국내 속보</b>: 평일 07:30 ~ 15:20, {discover.NEWS_EVERY}초마다 DART 공시·경제 뉴스 제목 확인 → 새 제목 있으면 AI 판단 (장 전 사건은 9시에 삼)<br>"
+             f"<b>국내 속보</b>: 평일 07:30 ~ 15:20, {discover.NEWS_EVERY}초마다 DART 공시·경제 뉴스 제목 확인 → 호재면 매수, 보유 종목 악재면 매도 (장 전 사건은 9시에 처리)<br>"
              "<b>국내 매수·매도</b>: 09:00 ~ 15:20 에 1분마다</div>")
     srcs = ""
     for mk, sub in (("미국", "discover"), ("국내", "discover_kr")):
@@ -1179,7 +1183,7 @@ def render_kr(cfg, lc, view: str) -> str:
                    + "</div>" for r in runs if datetime.fromisoformat(r["ts"]).astimezone(KST).date() == today)
     nxt = discover_kr.next_run(datetime.now(KST))
     head = "국내 추천" + (f" · {datetime.fromisoformat(last['ts']).astimezone(KST):%m/%d %H:%M}" if last else "")
-    sub = f"<p class=s>장 전 08:20 + 장중 한 시간마다 (한국) 추천" + (f" · 다음 {nxt:%m/%d %H:%M}" if nxt else "") \
+    sub = f"<p class=s>개장 1시간 전 08:00 하루 한 번 추천, 나머지는 속보 감시" + (f" · 다음 {nxt:%m/%d %H:%M}" if nxt else "") \
         + (" · 실매매 켜짐" if on else " · 추천만") + "</p>" + (f"<section class=card>{log_}</section>" if log_ else "")
     items = []
     for p in sorted((last or {}).get("picks", []), key=lambda x: -x.get("confidence", 0)):

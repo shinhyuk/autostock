@@ -21,7 +21,7 @@ from . import market_hours
 
 log = logging.getLogger("discover_kr")
 KST = market_hours.KST
-RUN_AT_KST = ((8, 20), (9, 30), (10, 30), (11, 30), (12, 30), (13, 30), (14, 30))   # 장 전 + 장중 한 시간마다 (12/7 사용자: 빨리빨리)
+RUN_AT_KST = ((8, 0),)   # 12/7 사용자: 추천은 장 시작 1시간 전 한 번 (살 것 + 보유 종목 팔지 점검), 나머지는 속보 감시
 OPEN_T, CLOSE_T = (9, 0), (15, 20)              # 매매 시간 (15:20~15:30 동시호가는 뺌)
 # 휴장일 (주말 외). 빠진 날이 있어도 '오늘 코스피 시세가 있는 날에만 주문' 확인이 한 번 더 막는다.
 KR_HOLIDAYS = {"2026-12-25", "2026-12-31", "2027-01-01", "2027-02-08", "2027-02-09", "2027-03-01", "2027-05-05",
@@ -257,6 +257,18 @@ def loop(cfg_fn, stop: threading.Event, every: float = 60, live_cfg_fn=None) -> 
                 except Exception as e:
                     log.warning("국내 AI 발굴 실패: %s", e)
                     us._log(folder, "picks.jsonl", {"ts": now.isoformat(), "error": f"{type(e).__name__}: {e}"[:200], "picks": []})
+                try:                                          # 보유 종목 장전 점검 (팔지 말지) — AI 호출은 잠금 밖에서
+                    with us.LOCK:
+                        live = live_book(live_cfg_fn) if live_cfg_fn else None
+                    if live:
+                        calls = us.preopen_calls(live, cfg.model, now, quote_fn=chart, money=money, tz=KST)
+                        if calls:
+                            with us.LOCK:
+                                lv2 = live_book(live_cfg_fn)
+                                if lv2:
+                                    us.apply_preopen(lv2, calls, now, tz=KST)
+                except Exception as e:
+                    log.warning("국내 장전 점검 실패: %s", e)
             sess = session(now)
             opened = sess == "regular" and market_open_today(now)
             if opened:
@@ -326,6 +338,8 @@ ALERT_SYSTEM = """\
 - 고를 종목: 공시한 회사나 직접 수혜 기업만. 상한가 근처까지 이미 오른 종목, 시가총액 상위 10위 초대형주, ETF·스팩 제외.
 - symbol 은 6자리 종목코드 (정확해야 함, 모르면 고르지 말 것).
 - confidence: '몇 시간~며칠 안에 오른다'는 확신 0~1. 애매하면 0.6 미만. 사건이 아니면 is_event=false, picks 는 빈 목록.
+- sells: 메시지 끝의 '지금 보유 중' 종목에 분명한 악재(실적 쇼크·유상증자·CB 발행·소송·계약 해지·거래정지 사유·횡령 등)가 있으면 그 코드.
+  애매하거나 관련 없으면 빈 목록. 사건이 아니어도(is_event=false) sells 는 채울 수 있음.
 - 모든 설명은 한국어."""
 
 
@@ -342,6 +356,7 @@ class KRAlert(BaseModel):
     why: str = Field(description="왜 중요한지 한 문장 (한국어)")
     confidence: float = Field(description="사건이라는 확신도 0~1")
     picks: list[KRFastPick] = Field(default_factory=list, description="지금 바로 살 종목 0~3개")
+    sells: list[str] = Field(default_factory=list, description="'지금 보유 중' 종목 가운데 이 뉴스(악재) 때문에 지금 팔아야 할 6자리 코드 (없으면 빈 목록)")
 
 
 def news_watch_on(now: datetime) -> bool:
@@ -371,7 +386,14 @@ def news_step(cfg, folder: str, live_fn, now: datetime, fetch=None, screen=None,
         return None
     t0 = time.time()
     try:
-        alert, u1 = (screen or (lambda h: us.screen_news(cfg.model, h, system=ALERT_SYSTEM, fmt=KRAlert, tz=KST, tzname="KST")))(new)
+        with us.LOCK:
+            lv0 = live_fn()
+        held = [f"{s_} {p_.get('name', '')}".strip() for s_, p_ in lv0.s["positions"].items()] if lv0 else []
+    except Exception:
+        held = []
+    try:
+        alert, u1 = (screen or (lambda h: us.screen_news(cfg.model, h, system=ALERT_SYSTEM, fmt=KRAlert, tz=KST, tzname="KST",
+                                                         held=held)))(new)
         ds["judged"] += 1
         ds.pop("err", None)
     except Exception as ex:
@@ -384,8 +406,18 @@ def news_step(cfg, folder: str, live_fn, now: datetime, fetch=None, screen=None,
         p.symbol = code(p.symbol)
     us._log(folder, "news.jsonl", {"ts": now.isoformat(), "kind": "alert", "n_heads": len(new), "usage": u1, "is_event": alert.is_event,
                                    "headline": alert.headline, "confidence": alert.confidence, "sec": round(time.time() - t0, 1)})
+    sold = []
+    if getattr(alert, "sells", None):
+        with us.LOCK:
+            live = live_fn()
+            if live:
+                sold = us.mark_news_sells(live, [code(x) for x in alert.sells], f"{alert.headline[:80]} · {alert.why}"[:160], now, tz=KST)
+                if sold and session(now) == "regular":
+                    live.step(now, quote_fn)
+        if sold:
+            us._log(folder, "news.jsonl", {"ts": now.isoformat(), "kind": "sell_event", "headline": alert.headline, "sold": sold})
     if not alert.is_event or alert.confidence < 0.55 or not alert.picks or st.get("event_n", 0) >= us.EVENT_MAX_PER_DAY:
-        return {"alert": alert.model_dump(), "bought": []}
+        return {"alert": alert.model_dump(), "bought": [], "sold": sold}
     st["event_n"] = st.get("event_n", 0) + 1
     us._save_news_state(folder, st)
     picks = us.event_picks(alert, quote_fn, atr_fn or atr_pct)

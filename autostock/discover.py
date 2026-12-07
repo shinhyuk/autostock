@@ -32,8 +32,9 @@ START_KRW = 10_000_000
 MAX_POS = 8
 POS_FRAC = 0.10                  # 종목당 자산의 10%
 ORDER_DAYS = 3                   # 매수 대기 주문 유효 기간(거래일 근사: 달력 4일)
-RUN_AT_ET = ((7, 0), (8, 45), (9, 45), (10, 45), (11, 45), (12, 45), (13, 45), (14, 45), (15, 30), (16, 30))
-# 12/7 사용자: "추천도 빨리빨리" → 프리장 2번 + 정규장 한 시간마다 + 애프터 1번 = 하루 10번 (한국 겨울 21:00 · 22:45 · 23:45 … 05:30 · 06:30)
+RUN_AT_ET = ((8, 30),)
+# 12/7 사용자: "추천은 장 시작 1시간 전에 한 번만 하고 사고팔지 정하고, 나머지는 기사 보고 계속 트래킹"
+#   → 개장 1시간 전 1번: 새 추천(살 것) + 보유 종목 점검(팔 것). 그 뒤는 속보 감시가 사고(호재)·팔기(보유 종목 악재)
 BUY_PER_RUN, MIN_CONF = 3, 0.5                           # 회차마다 확신도 높은 순으로 최대 3개를 바로 삼 (12/7 사용자: 공격적으로)
 MODEL_PRICE = {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2.0, 10.0), "claude-opus-5-5": (4.0, 20.0),
                "claude-fable-5-2": (8.0, 40.0)}               # 달러, 입력·출력 100만 토큰당 (Haiku 5.5 는 10만 토큰 이하 요청 기준)
@@ -370,21 +371,32 @@ class Book:
                "reason": call.reason, "next_target": pos["target"]}
         pos["reviews"] = (pos.get("reviews", []) + [{k: rec[k] for k in ("ts", "price", "action", "reason", "next_target")}])[-5:]
         self.log("trades.jsonl", rec)
+        why, px = self._act(sym, pos, last, now, action, "목표 도달 · AI 판단")
+        if why is False:
+            pos["target"] = old_t                                 # 주문이 안 들어감 → 다음 확인 때 다시 판단
+            pos["review_after"] = (now + timedelta(minutes=REVIEW_RETRY_MIN)).isoformat()
+            return None, None
+        if why:
+            return why, px
+        pos["stop"] = round(max(pos["stop"], pos["entry"]), 4)    # 목표까지 왔으면 최소한 본전은 지키게
+        return None, None
+
+    def _act(self, sym: str, pos: dict, last: float, now: datetime, action: str, label: str):
+        """AI 판단 실행. sell_all → (이유, 가격) 돌려주면 호출부가 전량 매도. sell_half → 여기서 절반 매도.
+        반환 (None, None)=보유(또는 절반 매도 끝), (False, None)=절반 매도 주문 실패."""
+        if action == "sell_half" and pos["qty"] < 2:
+            action = "sell_all" if label.startswith("[") else "hold"   # 속보 악재·장전 점검은 1주면 다 팖
         if action == "sell_all":
-            return "목표 도달 · AI 판단 전량 매도", last
+            return f"{label} 전량 매도", last
         if action == "sell_half":
             q = pos["qty"] // 2
             got = self.trader("sell", sym, q, last) if self.trader else (q, last)
-            if got and got[0] >= 1:
-                q_, px = got
-                pos["qty"] -= q_; self.s["cash"] += q_ * px
-                self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "sell_part", "symbol": sym, "qty": q_, "price": px,
-                                          "pnl_pct": round((px / pos["entry"] - 1) * 100, 2), "why": "목표 도달 · AI 판단 절반 매도"})
-            else:
-                pos["target"] = old_t                             # 주문이 안 들어감 → 다음 확인 때 다시 판단
-                pos["review_after"] = (now + timedelta(minutes=REVIEW_RETRY_MIN)).isoformat()
-                return None, None
-        pos["stop"] = round(max(pos["stop"], pos["entry"]), 4)    # 목표까지 왔으면 최소한 본전은 지키게
+            if not got or got[0] < 1:
+                return False, None
+            q_, px = got
+            pos["qty"] -= q_; self.s["cash"] += q_ * px
+            self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "sell_part", "symbol": sym, "qty": q_, "price": px,
+                                      "pnl_pct": round((px / pos["entry"] - 1) * 100, 2), "why": f"{label} 절반 매도"})
         return None, None
 
     def reconcile(self, acct, now: datetime) -> None:
@@ -466,6 +478,15 @@ class Book:
                 selling = bool(self.trader and acct and any(o["symbol"] == sym and o["side"] == "sell" for o in acct["open"]))
                 if trail and not why and not selling and self.reviewer and pos.get("target") and hi >= pos["target"]:
                     why, px = self._review(sym, pos, last, now)    # 목표 도달 → AI 가 들고 갈지·절반·전부 매도 판단
+                pt = pos.get("plan_today") or {}
+                tz_ = market_hours.KST if self.market == "kr" else market_hours.ET
+                if (not why and not selling and pt.get("day") == now.astimezone(tz_).date().isoformat() and not pt.get("done")
+                        and pt.get("action") in ("sell_all", "sell_half")):
+                    w_, p_ = self._act(sym, pos, last, now, pt["action"], pt.get("label") or "[장전 점검]")
+                    if w_:
+                        why, px = w_, p_                      # 전량 매도 (아래에서 실행)
+                    elif w_ is None:
+                        pt["done"] = True                     # 절반 매도 끝
                 if why and selling:
                     why = None                                # 이미 매도 주문이 걸려 있음 → 겹쳐 내지 않음
                 if why and self.trader:                       # 실계좌: 실제로 팔고 체결가로 기록 (안 팔리면 다음에 다시)
@@ -947,7 +968,7 @@ TARGET_SYSTEM = """\
 
 
 def review_target(model: str, sym: str, pos: dict, last: float, client=None, quote_fn=None, news_fn=None,
-                  money=lambda v: f"${v:,.2f}") -> TargetCall:
+                  money=lambda v: f"${v:,.2f}", system: str = "") -> TargetCall:
     """목표가에 닿은 종목: 최근 뉴스 제목과 가격 흐름을 보고 계속 보유·절반 매도·전부 매도를 정한다 (웹 검색 없이, 몇 초)."""
     import anthropic
     client = client or anthropic.Anthropic(timeout=45.0, max_retries=1)
@@ -961,11 +982,66 @@ def review_target(model: str, sym: str, pos: dict, last: float, client=None, quo
            f"산 이유: {pos.get('thesis') or '(없음)'}\n이전 판단: {json.dumps(pos.get('reviews', [])[-2:], ensure_ascii=False)}\n"
            f"최근 일봉(날짜, 종가, 거래량): {closes}\n최근 뉴스 제목:\n"
            + ("\n".join(f"- {datetime.fromtimestamp(h['ts'], market_hours.ET):%m-%d %H:%M} · {h['title']}" for h in heads[:15]) or "(없음)"))
-    resp = client.messages.parse(model=model, max_tokens=3000, system=TARGET_SYSTEM, output_format=TargetCall,
+    resp = client.messages.parse(model=model, max_tokens=3000, system=system or TARGET_SYSTEM, output_format=TargetCall,
                                  messages=[{"role": "user", "content": txt}])
     if resp.parsed_output is None:
         raise ValueError(f"목표 판단 응답 없음 ({resp.stop_reason})")
     return resp.parsed_output
+
+
+PREOPEN_SYSTEM = """\
+당신은 주식 보유 종목을 관리하는 트레이더입니다. 1시간 뒤 장이 열립니다. 최근 뉴스 제목과 가격 흐름을 보고 오늘 이 종목을
+계속 들고 갈지(hold), 절반 팔지(sell_half), 전부 팔지(sell_all) 정하세요.
+- 팔 이유: 악재(실적 쇼크·소송·유상증자·계약 취소·규제), 산 이유가 사라짐, 재료 소진 뒤 추세가 꺾임.
+- 들고 갈 이유: 산 이유가 아직 진행 중이거나 새 호재. 손절선은 따로 지켜지므로 단순한 하루 출렁임만으로 팔지 마세요.
+- next_target_pct 는 아무 값이나 (쓰지 않음). 모든 설명은 한국어."""
+
+
+def preopen_calls(book: "Book", model: str, now: datetime, quote_fn=None, money=lambda v: f"${v:,.2f}", tz=None) -> dict:
+    """장 시작 1시간 전: 보유 종목마다 오늘 계속 들고 갈지·팔지 AI 판단 (잠금 밖에서 호출). {sym: TargetCall 또는 예외 글}"""
+    tz = tz or market_hours.ET
+    today = now.astimezone(tz).date().isoformat()
+    out = {}
+    for sym, pos in list(book.s["positions"].items()):
+        if (pos.get("plan_today") or {}).get("day") == today:
+            continue
+        last = book.s.get("prices", {}).get(sym) or pos["entry"]
+        try:
+            out[sym] = review_target(model, sym, pos, last, quote_fn=quote_fn, money=money, system=PREOPEN_SYSTEM)
+        except Exception as e:
+            out[sym] = f"{type(e).__name__}: {e}"[:120]
+    return out
+
+
+def apply_preopen(book: "Book", calls: dict, now: datetime, tz=None) -> None:
+    """preopen_calls 결과를 (잠금 안에서 새로 읽은) 장부에 적는다. 매도는 개장 뒤 step 에서 실행."""
+    tz = tz or market_hours.ET
+    today = now.astimezone(tz).date().isoformat()
+    for sym, c in calls.items():
+        pos = book.s["positions"].get(sym)
+        if not pos:
+            continue
+        if isinstance(c, str):
+            book.log("trades.jsonl", {"ts": now.isoformat(), "kind": "review_fail", "symbol": sym, "err": "장전 점검 " + c})
+            continue
+        pos["plan_today"] = {"day": today, "action": c.action, "reason": c.reason, "label": "[장전 점검]"}
+        book.log("trades.jsonl", {"ts": now.isoformat(), "kind": "pre_review", "symbol": sym, "action": c.action, "reason": c.reason})
+    book.save()
+
+
+def mark_news_sells(book: "Book", syms, reason: str, now: datetime, tz=None) -> list[str]:
+    """속보 악재: 보유 종목을 오늘 전량 매도로 표시 (정규장 step 에서 실행)."""
+    tz = tz or market_hours.ET
+    today = now.astimezone(tz).date().isoformat()
+    got = []
+    for sym in syms:
+        pos = book.s["positions"].get(sym)
+        if pos and not ((pos.get("plan_today") or {}).get("action") == "sell_all" and pos["plan_today"].get("day") == today):
+            pos["plan_today"] = {"day": today, "action": "sell_all", "reason": reason, "label": "[속보 악재]"}
+            book.log("trades.jsonl", {"ts": now.isoformat(), "kind": "news_sell", "symbol": sym, "reason": reason})
+            got.append(sym)
+    book.save()
+    return got
 
 
 def live_book(live_cfg_fn):
@@ -1120,6 +1196,13 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                         if live:
                             got = buy_now(rows, live, now)
                             log.info("AI 발굴 실매수 대기 등록: %s", ", ".join(got) or "없음")
+                    if live:                                  # 보유 종목 점검 (팔지 말지) — AI 호출은 잠금 밖에서
+                        calls = preopen_calls(live, cfg.model, now)
+                        if calls:
+                            with LOCK:
+                                lv2 = live_book(live_cfg_fn)
+                                if lv2:
+                                    apply_preopen(lv2, calls, now)
                     log.info("AI 발굴 %s: 후보 %d개, 통과 %d개, 비용 약 $%.3f", key, len(rows), sum(r["ok"] for r in rows), usage.get("usd", 0))
                 except Exception as e:
                     log.warning("AI 발굴 실패: %s", e)
@@ -1306,6 +1389,8 @@ ALERT_SYSTEM = """\
 - 고를 종목: 그 사건의 직접 당사자나 직접 수혜 기업만 (발표한 회사, 계약을 따낸 회사, 규제·정책의 직접 수혜 업종 대표 종목).
   제목 끝 [티커]는 기사에 나온 종목. 인수되는 회사는 인수 가격 근처에서 멈추므로 제외. 레버리지 ETF·장외(OTC)·주가 2달러 미만 제외.
 - confidence: '몇 시간~며칠 안에 오른다'는 확신 0~1. 애매하면 0.6 미만. 사건이 아니면 is_event=false, picks 는 빈 목록.
+- sells: 메시지 끝의 '지금 보유 중' 종목에 대한 분명한 악재(실적 쇼크·소송·규제·계약 취소·유상증자·경영진 문제 등)가 있으면 그 티커.
+  애매하거나 관련 없으면 빈 목록. 사건이 아니어도(is_event=false) sells 는 채울 수 있음.
 - 모든 설명은 한국어."""
 
 
@@ -1322,6 +1407,7 @@ class Alert(BaseModel):
     why: str = Field(description="왜 중요한지 한 문장 (한국어)")
     confidence: float = Field(description="사건이라는 확신도 0~1")
     picks: list[FastPick] = Field(default_factory=list, description="지금 바로 살 종목 0~3개")
+    sells: list[str] = Field(default_factory=list, description="'지금 보유 중' 종목 가운데 이 뉴스(악재) 때문에 지금 팔아야 할 티커 (없으면 빈 목록)")
 
 
 class EventPicks(BaseModel):
@@ -1426,7 +1512,7 @@ def gather_news(queries, status: dict | None = None, feeds=FEEDS, timeout: float
 
 
 def screen_news(model: str, heads: list[dict], client=None, system: str = ALERT_SYSTEM, fmt=None, tz=None,
-                tzname: str = "ET") -> tuple[Alert, dict]:
+                tzname: str = "ET", held=()) -> tuple[Alert, dict]:
     """새 제목들 중 사건이 있는지, 있으면 바로 살 종목까지 (웹 검색 없이 한 번에, 몇 초)."""
     import anthropic
     client = client or anthropic.Anthropic(timeout=45.0, max_retries=1)
@@ -1435,7 +1521,8 @@ def screen_news(model: str, heads: list[dict], client=None, system: str = ALERT_
     text = "\n".join(f"- {datetime.fromtimestamp(h['ts'], tz):%m-%d %H:%M} {tzname} · {h['publisher']} · {h['title']}"
                      + (f" [{', '.join(h['tickers'])}]" if h.get("tickers") else "") for h in heads)
     resp = client.messages.parse(model=model, max_tokens=3000, system=system, output_format=fmt or Alert,
-                                 messages=[{"role": "user", "content": f"지금 {datetime.now(tz):%m-%d %H:%M} {tzname}. 방금 나온 뉴스 제목:\n{text}"}])
+                                 messages=[{"role": "user", "content": f"지금 {datetime.now(tz):%m-%d %H:%M} {tzname}. 방금 나온 뉴스 제목:\n{text}"
+                                            + f"\n\n지금 보유 중: {', '.join(held) or '없음'}"}])
     if resp.parsed_output is None:
         raise ValueError(f"속보 판단 응답 없음 ({resp.stop_reason})")
     u = {"in": resp.usage.input_tokens or 0, "out": resp.usage.output_tokens or 0, "search": 0, "model": model}
@@ -1537,7 +1624,13 @@ def news_step(cfg, folder: str, books, now: datetime, fetch=None, screen=None, q
         return None
     t0 = time.time()
     try:
-        alert, u1 = (screen or (lambda h: screen_news(cfg.model, h)))(new)
+        with LOCK:
+            lv0 = books()[1]
+        held = list(lv0.s["positions"]) if lv0 else []
+    except Exception:
+        held = []
+    try:
+        alert, u1 = (screen or (lambda h: screen_news(cfg.model, h, held=held)))(new)
         ds["judged"] += 1
         ds.pop("err", None)
     except Exception as ex:
@@ -1548,8 +1641,18 @@ def news_step(cfg, folder: str, books, now: datetime, fetch=None, screen=None, q
     _save_news_state(folder, st)
     _log(folder, "news.jsonl", {"ts": now.isoformat(), "kind": "alert", "n_heads": len(new), "usage": u1, "is_event": alert.is_event,
                                 "headline": alert.headline, "confidence": alert.confidence, "sec": round(time.time() - t0, 1)})
+    sold = []
+    if getattr(alert, "sells", None):
+        with LOCK:
+            live = books()[1]
+            if live:
+                sold = mark_news_sells(live, [x.upper().strip() for x in alert.sells], f"{alert.headline[:80]} · {alert.why}"[:160], now)
+                if sold and tradable(now) == "regular":
+                    live.step(now, lambda sym, rng="5d", interval="5m": quote_fn(sym, rng, interval, prepost=True))
+        if sold:
+            _log(folder, "news.jsonl", {"ts": now.isoformat(), "kind": "sell_event", "headline": alert.headline, "sold": sold})
     if not alert.is_event or alert.confidence < 0.55 or not alert.picks or st["event_n"] >= EVENT_MAX_PER_DAY:
-        return {"alert": alert.model_dump(), "bought": []}
+        return {"alert": alert.model_dump(), "bought": [], "sold": sold}
     st["event_n"] += 1
     _save_news_state(folder, st)
     picks = event_picks(alert, quote_fn, atr_fn)

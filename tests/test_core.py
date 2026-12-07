@@ -1923,11 +1923,11 @@ def test_discover_filters_picks_and_paper_trades(tmp_path):
 
 def test_discover_schedule_skips_holidays():
     from autostock import discover as dc
-    assert dc.due(datetime(2026, 11, 30, 7, 35, tzinfo=ET), "") == "2026-11-30 07:00"
-    assert dc.due(datetime(2026, 11, 30, 7, 35, tzinfo=ET), "2026-11-30 07:00") == ""          # 같은 회차 한 번만
-    assert dc.due(datetime(2026, 11, 30, 16, 40, tzinfo=ET), "2026-11-30 13:30") == "2026-11-30 16:30"
-    assert dc.due(datetime(2026, 11, 26, 7, 35, tzinfo=ET), "") == ""                          # 추수감사절
-    assert dc.due(datetime(2026, 11, 28, 7, 35, tzinfo=ET), "") == ""                          # 토요일
+    assert dc.due(datetime(2026, 11, 30, 8, 35, tzinfo=ET), "") == "2026-11-30 08:30"
+    assert dc.due(datetime(2026, 11, 30, 8, 35, tzinfo=ET), "2026-11-30 08:30") == ""          # 하루 한 번만
+    assert dc.due(datetime(2026, 11, 30, 7, 35, tzinfo=ET), "") == ""                          # 개장 1시간 전 전에는 안 함
+    assert dc.due(datetime(2026, 11, 26, 8, 35, tzinfo=ET), "") == ""                          # 추수감사절
+    assert dc.due(datetime(2026, 11, 28, 8, 35, tzinfo=ET), "") == ""                          # 토요일
     assert [dc.tradable(datetime(2026, 11, 30, h, m, tzinfo=ET)) for h, m in ((3, 0), (5, 0), (10, 0), (17, 0), (20, 30))] == \
         ["", "pre", "regular", "post", ""]
     assert dc.tradable(datetime(2026, 11, 27, 14, 0, tzinfo=ET)) == "post"                    # 조기폐장일 13:00 이후는 애프터
@@ -2156,7 +2156,7 @@ def test_seed_from_recent_buys_best_recent_picks_at_current_price(tmp_path):
     assert live.s["orders"][0]["buy_below"] == round(5.5 * 1.03, 4)
     assert dc.seed_from_recent(str(folder), live, now, q) == []    # 이미 주문이 있으면 다시 안 걺
     nxt = dc.next_run_kst(datetime(2026, 12, 4, 17, 0, tzinfo=ET))   # 금요일 오후 → 다음 회차는 월요일 07:30 ET
-    assert nxt.strftime("%m-%d %H:%M") == "12-07 21:00"
+    assert nxt.strftime("%m-%d %H:%M") == "12-07 22:30"
 
 
 def test_trader_failure_reason_shown_on_order(tmp_path):
@@ -2544,9 +2544,9 @@ def test_kr_session_due_and_code():
     assert kr.session(datetime(2026, 12, 7, 15, 25, tzinfo=K)) == ""          # 동시호가는 안 함
     assert kr.session(datetime(2026, 12, 5, 10, 0, tzinfo=K)) == ""           # 토요일
     assert kr.session(datetime(2026, 12, 25, 10, 0, tzinfo=K)) == ""          # 휴장
-    assert kr.due(datetime(2026, 12, 7, 8, 25, tzinfo=K), "") == "2026-12-07 08:20"
-    assert kr.due(datetime(2026, 12, 7, 8, 25, tzinfo=K), "2026-12-07 08:20") == ""
-    assert kr.next_run(datetime(2026, 12, 5, 18, 0, tzinfo=K)) == datetime(2026, 12, 7, 8, 20, tzinfo=K)
+    assert kr.due(datetime(2026, 12, 7, 8, 25, tzinfo=K), "") == "2026-12-07 08:00"
+    assert kr.due(datetime(2026, 12, 7, 8, 25, tzinfo=K), "2026-12-07 08:00") == ""
+    assert kr.next_run(datetime(2026, 12, 5, 18, 0, tzinfo=K)) == datetime(2026, 12, 7, 8, 0, tzinfo=K)
 
 
 def test_kr_check_thresholds():
@@ -2652,3 +2652,27 @@ def test_kr_verify_names_and_news_step(tmp_path):
     assert r["bought"] == ["111111"] and calls and calls[0][:2] == ("buy", "111111")   # 이름 안 맞는 222222 는 안 삼
     assert kr.news_step(N(model="m"), str(tmp_path / "kr"), lambda: live, now, fetch=lambda: heads, screen=None) is None   # 같은 제목 다시 안 봄
     assert dc._ts("2026.12.07 09:00") == datetime(2026, 12, 7, 9, 0, tzinfo=kr.KST).timestamp()
+
+
+def test_preopen_plan_and_news_sell(tmp_path):
+    from autostock import discover as dc
+    now = datetime(2026, 12, 7, 8, 30, tzinfo=ET)
+    sold = []
+    tr = lambda side, sym, q, px: (sold.append((side, sym, q)) or (q, px))
+    b = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 5, tr, rules=True)
+    for s_ in ("AAA", "BBB", "CCC"):
+        b.s["positions"][s_] = {"qty": 10, "entry": 10.0, "stop": 8.0, "target": 20.0, "high": 10.0, "ts": now.isoformat(), "until": "2027-03-01T00:00:00-05:00"}
+    TC = dc.TargetCall
+    calls = {"AAA": TC(action="hold", reason="유지", next_target_pct=10),
+             "BBB": TC(action="sell_half", reason="재료 소진", next_target_pct=10), "CCC": "Err: x"}
+    dc.apply_preopen(b, calls, now)
+    assert b.s["positions"]["BBB"]["plan_today"]["action"] == "sell_half"
+    assert dc.mark_news_sells(b, ["AAA", "ZZZ"], "소송", now) == ["AAA"]
+    assert dc.mark_news_sells(b, ["AAA"], "소송", now) == []              # 같은 날 두 번 표시 안 함
+    q = lambda sym, rng="5d", interval="5m", **k: {"meta": {}, "bars": [(1, 10, 10, 10, 10, 1)]}
+    b.step(datetime(2026, 12, 7, 10, 0, tzinfo=ET), q)
+    assert "AAA" not in b.s["positions"] and b.s["positions"]["BBB"]["qty"] == 5 and b.s["positions"]["CCC"]["qty"] == 10
+    b.step(datetime(2026, 12, 7, 10, 5, tzinfo=ET), q)
+    assert b.s["positions"]["BBB"]["qty"] == 5                               # 절반 매도는 하루 한 번만
+    kinds = [json.loads(l)["kind"] for l in open(tmp_path / "l" / "trades.jsonl")]
+    assert "pre_review" in kinds and "news_sell" in kinds and "review_fail" in kinds
