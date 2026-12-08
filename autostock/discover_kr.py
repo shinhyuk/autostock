@@ -45,7 +45,9 @@ SYSTEM = """\
 - 이미 보유·대기 중인 종목은 다시 추천하지 말 것
 - 근거(thesis)는 한국어 두세 문장, 어떤 뉴스·공시에 근거했는지 포함
 - 검색은 뉴스·공시 확인에만 쓰세요. 현재가를 찾으려고 검색하지 마세요: 가격(buy_below·stop·target)은 아는 범위에서 대략 적으면
-  되고, 서버가 실제 시세로 다시 맞춥니다. 종목코드(6자리)만은 정확해야 합니다."""
+  되고, 서버가 실제 시세로 다시 맞춥니다. 종목코드(6자리)만은 정확해야 합니다.
+- confidence 는 '보유 기간 안에 손절가보다 목표가에 먼저 닿을 확률'. 부풀리지 말 것 (0.5 미만이면 사지 않음)
+- scores 4개(0~10)를 반드시 채우고, confidence 가 그 점수와 맞게: 재료·신선도·근거가 높고 위험이 낮을수록 높게"""
 
 
 class KRPick(BaseModel):
@@ -56,8 +58,9 @@ class KRPick(BaseModel):
     buy_below: float = Field(description="이 가격 이하로 내려오면 매수 (원, 지금가 이하)")
     stop: float = Field(description="손절 가격 (원, buy_below 보다 낮게)")
     target: float = Field(description="목표 가격 (원, buy_below 보다 높게)")
-    confidence: float = Field(description="확신도 0~1")
+    confidence: float = Field(description=us.CONF_DESC)
     horizon_days: int = Field(description="예상 보유 기간(일), 5~60")
+    scores: us.Scores | None = Field(default=None, description="확신도의 근거 점수 4개")
 
 
 class KRPicks(BaseModel):

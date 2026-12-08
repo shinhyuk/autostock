@@ -79,7 +79,19 @@ SYSTEM = """\
 - 뒤쫓아 사지 말 것: buy_below 는 지금 가격 이하의 '저점' 가격(최근 지지선·눌림 구간)
 - stop 은 buy_below 보다 낮게, target 은 buy_below 보다 높게. 근거 없는 큰 목표 금지
 - 이미 보유·대기 중인 종목은 다시 추천하지 말 것
-- 근거(thesis)는 한국어 두세 문장, 어떤 뉴스에 근거했는지 포함"""
+- 근거(thesis)는 한국어 두세 문장, 어떤 뉴스에 근거했는지 포함
+- confidence 는 '보유 기간 안에 손절가보다 목표가에 먼저 닿을 확률'. 부풀리지 말 것 (0.5 미만이면 사지 않음)
+- scores 4개(0~10)를 반드시 채우고, confidence 가 그 점수와 맞게: 재료·신선도·근거가 높고 위험이 낮을수록 높게"""
+
+
+class Scores(BaseModel):
+    catalyst: int = Field(description="재료 강도 0~10: 이 뉴스·사건이 실적·주가에 주는 영향 크기")
+    fresh: int = Field(description="신선도 0~10: 아직 주가에 덜 반영됐나 (이미 급등했으면 낮게)")
+    evidence: int = Field(description="근거 신뢰 0~10: 공시·공식 발표 등 확인된 사실이면 높게, 소문·추측이면 낮게")
+    risk: int = Field(description="위험 0~10 (높을수록 위험): 변동성·희석·적자·소송 등")
+
+
+CONF_DESC = "확신도 0~1 = 보유 기간 안에 손절가보다 목표가에 먼저 닿을 확률 (솔직하게, 보통 0.4~0.8)"
 
 
 class Pick(BaseModel):
@@ -90,8 +102,9 @@ class Pick(BaseModel):
     buy_below: float = Field(description="이 가격 이하로 내려오면 매수 (달러, 지금가 이하)")
     stop: float = Field(description="손절 가격 (달러, buy_below 보다 낮게)")
     target: float = Field(description="목표 가격 (달러, buy_below 보다 높게)")
-    confidence: float = Field(description="확신도 0~1")
+    confidence: float = Field(description=CONF_DESC)
     horizon_days: int = Field(description="예상 보유 기간(일), 5~60")
+    scores: Scores | None = Field(default=None, description="확신도의 근거 점수 4개")
 
 
 class Picks(BaseModel):

@@ -2676,3 +2676,11 @@ def test_preopen_plan_and_news_sell(tmp_path):
     assert b.s["positions"]["BBB"]["qty"] == 5                               # 절반 매도는 하루 한 번만
     kinds = [json.loads(l)["kind"] for l in open(tmp_path / "l" / "trades.jsonl")]
     assert "pre_review" in kinds and "news_sell" in kinds and "review_fail" in kinds
+
+
+def test_pick_detail_numbers():
+    from autostock import web
+    h = web.pick_detail({"confidence": .6, "last": 10, "target": 12, "stop": 9,
+                         "scores": {"catalyst": 8, "fresh": 6, "evidence": 7, "risk": 4}}, str, .5)
+    assert "확신 60%" in h and "이상 ✓" in h and "재료 8" in h and "+20.0%" in h and "−10.0%" in h and "1:2.0" in h and "기대값 +8.0%" in h
+    assert "미달 ✗" in web.pick_detail({"confidence": .4, "last": 10, "target": 12, "stop": 9}, str, .5)
