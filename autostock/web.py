@@ -1004,6 +1004,7 @@ def _news_row(add, mk, r, alerts_ok):
 
 def activity_log(data_dir: str, n: int = 200) -> list[dict]:
     """미국·국내의 추천·속보 판단·주문·매수·매도·막힘을 한 줄씩 시간순(최신 먼저)으로. [{t, mk, kind, text, tone}]"""
+    from . import discover
     rows = []
 
     def add(ts, mk, kind, text, tone=""):
@@ -1018,12 +1019,14 @@ def activity_log(data_dir: str, n: int = 200) -> list[dict]:
                 add(r["ts"], mk, "추천 실패", r["error"][:160], "loss")
                 continue
             ps = r.get("picks") or []
-            ok = [p for p in ps if p.get("ok")]
             cost = (r.get("usage") or {}).get("usd")
-            bad = [p for p in ps if not p.get("ok")]
-            add(r["ts"], mk, "AI 추천", f"후보 {len(ps)}개 · 시세 확인 통과 {len(ok)}개 ("
-                + ", ".join(f"{p['symbol']} {p.get('confidence', 0):.0%}" for p in ok[:5]) + ")"
-                + (" · 못 통과: " + ", ".join(f"{p['symbol']}({str(p.get('why') or '')[:30]})" for p in bad[:5]) if bad else "")
+            mc = discover.FAST_MIN_CONF if str(r.get("note", "")).startswith("[속보]") else discover.MIN_CONF
+            go, no = [], []
+            for p in ps:
+                w_ = live_skip(p, mc)
+                (no if w_ else go).append(f"{p['symbol']} {p.get('confidence', 0):.0%}" + (f" — {w_}" if w_ else ""))
+            add(r["ts"], mk, "AI 추천", f"후보 {len(ps)}개 · 실매수 대상 {len(go)}개 (" + ", ".join(go[:5]) + ")"
+                + (" · 안 삼: " + ", ".join(no[:5]) if no else "")
                 + (f" · 비용 ${cost:.3f}" if cost else "") + (f" · {str(r.get('note') or '')[:80]}" if r.get("note") else ""))
     for mk_, sub_ in (("미국", "discover"), ("국내", "discover_kr")):
         alerts = 0
@@ -1198,6 +1201,15 @@ def render_kr(cfg, lc, view: str) -> str:
                      f"<div class=th2>{e(p.get('thesis', ''))}</div></div><div class=r>{bd}</div></div>")
     return (f"<h2>{head}</h2>{sub}<section class='card lst'>"
             + ("".join(items) or "<div class=it><span class=s>아직 없음</span></div>") + "</section>")
+
+
+def live_skip(p: dict, min_conf: float) -> str:
+    """이 추천을 실계좌에서 안 사는 이유 ('' = 매수 대상). 가격 순서가 틀린 건 지금가 기준으로 다시 잡고 사므로 이유가 아님."""
+    if p.get("hard") or not p.get("last"):
+        return str(p.get("why") or "시세 없음")[:30]
+    if (p.get("confidence") or 0) < min_conf:
+        return f"확신 {p.get('confidence', 0):.0%} < 기준 {min_conf:.0%}"
+    return ""
 
 
 def pick_detail(p: dict, fmt, min_conf: float) -> str:

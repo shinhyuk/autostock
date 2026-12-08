@@ -2684,3 +2684,17 @@ def test_pick_detail_numbers():
                          "scores": {"catalyst": 8, "fresh": 6, "evidence": 7, "risk": 4}}, str, .5)
     assert "확신 60%" in h and "이상 ✓" in h and "재료 8" in h and "+20.0%" in h and "−10.0%" in h and "1:2.0" in h and "기대값 +8.0%" in h
     assert "미달 ✗" in web.pick_detail({"confidence": .4, "last": 10, "target": 12, "stop": 9}, str, .5)
+
+
+def test_paper_dup_still_buys_live_and_skip_reason(tmp_path):
+    from autostock import discover as dc, web
+    now = datetime(2026, 12, 7, 10, 0, tzinfo=ET)
+    paper = dc.Book(str(tmp_path / "p"), 1400, 1_000_000, 0.2, 5)
+    paper.s["positions"]["LLY"] = {"qty": 1, "entry": 900, "stop": 800, "target": 1000, "high": 900, "ts": now.isoformat(), "until": "2027-01-01T00:00:00-05:00"}
+    q = lambda sym, rng="5d", interval="5m", **k: {"meta": {}, "bars": [(i, 950, 950, 950, 950, 1e6) for i in range(10)]}
+    P = lambda s_, c: dc.Pick(symbol=s_, name=s_, theme="t", thesis="t", buy_below=940, stop=880, target=1100, confidence=c, horizon_days=10)
+    rows = paper.add_picks(dc.Picks(market_note="", picks=[P("LLY", .7)]), {}, now, q)
+    assert rows[0]["last"] == 950 and not rows[0]["ok"]
+    live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 5)
+    assert dc.buy_now(rows, live, now) == ["LLY"]                     # 가상 기록에 있어도 실계좌엔 없으면 삼
+    assert web.live_skip(rows[0], .5) == "" and "기준 50%" in web.live_skip({**rows[0], "confidence": .4}, .5)

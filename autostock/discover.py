@@ -80,6 +80,8 @@ SYSTEM = """\
 - stop 은 buy_below 보다 낮게, target 은 buy_below 보다 높게. 근거 없는 큰 목표 금지
 - 이미 보유·대기 중인 종목은 다시 추천하지 말 것
 - 근거(thesis)는 한국어 두세 문장, 어떤 뉴스에 근거했는지 포함
+- 검색은 뉴스·공시 확인에만 쓰세요. 현재가를 찾으려고 검색하지 마세요: 가격(buy_below·stop·target)은 아는 범위에서 대략 적으면
+  되고, 서버가 실제 시세로 다시 맞춥니다. 티커만은 정확해야 합니다.
 - confidence 는 '보유 기간 안에 손절가보다 목표가에 먼저 닿을 확률'. 부풀리지 말 것 (0.5 미만이면 사지 않음)
 - scores 4개(0~10)를 반드시 채우고, confidence 가 그 점수와 맞게: 재료·신선도·근거가 높고 위험이 낮을수록 높게"""
 
@@ -283,10 +285,11 @@ class Book:
         out = []
         for p in picks.picks[:5]:
             sym = p.symbol.upper().strip()
-            if sym in self.s["positions"] or any(o["symbol"] == sym for o in self.s["orders"]):
-                out.append({**p.model_dump(), "symbol": sym, "ok": False, "why": "이미 보유·대기 중"})
-                continue
             ok, why, last, hard = check(p, quote_fn, self.market)
+            if sym in self.s["positions"] or any(o["symbol"] == sym for o in self.s["orders"]):
+                # 가상 기록에만 이미 있는 것 — 실계좌 매수 판단(buy_now)은 시세·확신도로 따로 하므로 last·hard 는 남김
+                out.append({**p.model_dump(), "symbol": sym, "ok": False, "why": "가상 기록에 이미 있음", "last": last, "hard": hard})
+                continue
             row = {**p.model_dump(), "symbol": sym, "ok": ok, "why": why, "last": last, "hard": hard}
             out.append(row)
             if ok:
@@ -1202,7 +1205,7 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                     log.info("정리 매도 실패: %s", e)
             if key:
                 try:
-                    picks, usage = ask_claude(cfg.model, ctx)          # 몇십 초~몇 분: 잠금 밖에서
+                    picks, usage = ask_claude(cfg.model, ctx, max_uses=12)   # 몇십 초~몇 분: 잠금 밖에서
                     with LOCK:
                         rows = Book(folder, cfg.usdkrw).add_picks(picks, usage, now)
                         live = live_book(live_cfg_fn) if live_cfg_fn else None
