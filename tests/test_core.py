@@ -2720,3 +2720,14 @@ def test_inverse_hold_days_and_prompt():
     q = lambda sym, rng="5d", interval="5m", **k: {"meta": {}, "bars": [(1, 10, 10, 10, 10, 1)]}
     ep = dc.event_picks(a, q, lambda s_: .05)
     assert ep.picks[0].theme == "속보 인버스" and "악재" in ep.picks[0].thesis
+
+
+def test_mover_heads():
+    from autostock import discover as dc
+    st = {}
+    mv = lambda: [{"symbol": "AAA", "pct": 30.0, "price": 5, "name": ""}, {"symbol": "BBB", "pct": -8.0, "price": 9, "name": ""}]
+    nf = lambda q: [{"ts": 1, "publisher": "p", "title": f"{q[0]} news", "tickers": []}]
+    h = dc.mover_heads(st, "2026-12-08", mv, nf)
+    assert [x["title"] for x in h] == ["[AAA 오늘 +30%] AAA news", "[BBB 오늘 -8%] BBB news"] and h[0]["tickers"] == ["AAA"]
+    assert dc.mover_heads(st, "2026-12-08", mv, nf) == []                 # 같은 날 같은 종목은 한 번만
+    assert st["sources"]["Yahoo 급등락주"]["n"] == 2

@@ -1432,6 +1432,8 @@ ALERT_SYSTEM = """\
 몇 시간~며칠 동안 크게 움직일 '새로운' 사건(정부 성명·행정명령·규제·대형 계약 수주·인수합병·FDA 승인·대형 해킹·실적 쇼크 등)이
 있는지 판단하고, 있으면 지금 바로 살 종목을 0~3개 고르세요. 빨리 사는 게 중요하므로 웹 검색 없이 제목과 알고 있는 지식으로 판단합니다.
 - 이미 며칠 된 이야기, 일반 시황 요약, 의견 기사, 작은 회사 홍보성 보도자료(의미 없는 제휴·수상·참가 소식)는 사건이 아닙니다.
+- '[ABC 오늘 +12%]' 처럼 시작하는 제목은 오늘 실제로 크게 움직이는 종목의 기사입니다 (몇 시간 전 기사일 수 있음). 그 움직임의
+  원인이 며칠 더 이어질 재료면 사건으로 보세요 (전일보다 이미 25% 넘게 오른 종목은 서버가 알아서 안 삼).
 - 고를 종목: 그 사건의 직접 당사자나 직접 수혜 기업만 (발표한 회사, 계약을 따낸 회사, 규제·정책의 직접 수혜 업종 대표 종목).
   제목 끝 [티커]는 기사에 나온 종목. 인수되는 회사는 인수 가격 근처에서 멈추므로 제외. 레버리지 ETF·장외(OTC)·주가 2달러 미만 제외.
 - confidence: '몇 시간~며칠 안에 오른다'는 확신 0~1. 애매하면 0.6 미만. 사건이 아니면 is_event=false, picks 는 빈 목록.
@@ -1529,6 +1531,43 @@ def news_headlines(queries, timeout: float = 10, max_age_min: float = NEWS_MAX_A
                 out.append({"ts": ts, "publisher": n.get("publisher", ""), "title": t,
                             "tickers": [x for x in (n.get("relatedTickers") or []) if isinstance(x, str)][:5]})
     return out
+
+
+MOVER_MIN_PCT, MOVERS_EVERY, MOVER_PER_POLL = 5.0, 120, 3
+
+
+def movers(timeout: float = 8) -> list[dict]:
+    """야후 '오늘 많이 오른·내린·거래 많은' 미국 주식 (정규장 기준). 주가 $2 이상, ±5% 이상만. [{symbol, pct, price, name}]"""
+    out = {}
+    for scr in ("day_gainers", "day_losers", "most_actives"):
+        try:
+            j = json.loads(_get("https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved?count=25&scrIds=" + scr, timeout))
+            for q in ((j.get("finance") or {}).get("result") or [{}])[0].get("quotes") or []:
+                sym, pct, px = q.get("symbol"), q.get("regularMarketChangePercent"), q.get("regularMarketPrice")
+                if sym and pct is not None and px and px >= 2 and abs(pct) >= MOVER_MIN_PCT:
+                    out[sym] = {"symbol": sym, "pct": round(pct, 1), "price": px, "name": q.get("shortName") or ""}
+        except Exception as e:
+            log.info("야후 급등락 목록 실패 %s: %s", scr, e)
+    return list(out.values())
+
+
+def mover_heads(st: dict, day: str, fetch_movers=movers, fetch_news=None) -> list[dict]:
+    """12/9 사용자: '전수조사가 맞나' → 고정 종목 뉴스만 보지 않고, 오늘 실제로 크게 움직이는 종목의 뉴스를 찾아 같이 판단."""
+    if time.time() - st.get("movers_at", 0) >= MOVERS_EVERY:
+        st["movers"], st["movers_at"] = fetch_movers(), time.time()
+    done = st.get("mover_done") or {}
+    if done.get("day") != day:
+        done = {"day": day, "syms": []}
+    todo = [m for m in sorted(st.get("movers") or [], key=lambda m: -abs(m["pct"])) if m["symbol"] not in done["syms"]][:MOVER_PER_POLL]
+    heads = []
+    for m in todo:
+        done["syms"].append(m["symbol"])
+        for h in (fetch_news or (lambda q: news_headlines(q, max_age_min=18 * 60)))([m["symbol"]])[:4]:
+            heads.append({**h, "title": f"[{m['symbol']} 오늘 {m['pct']:+.0f}%] {h['title']}",
+                          "tickers": list(dict.fromkeys([m["symbol"]] + h.get("tickers", [])))[:5]})
+    st["mover_done"] = done
+    st.setdefault("sources", {})["Yahoo 급등락주"] = {"at": time.time(), "n": len(st.get("movers") or []), "kept": len(heads), "err": ""}
+    return heads
 
 
 def gather_news(queries, status: dict | None = None, feeds=FEEDS, timeout: float = 8, yahoo: bool = True) -> list[dict]:
@@ -1684,14 +1723,26 @@ def news_step(cfg, folder: str, books, now: datetime, fetch=None, screen=None, q
     st = news_state(folder)
     k = st.get("k", 0)
     qs = [NEWS_ALWAYS] + [NEWS_QUERIES[(k + i) % len(NEWS_QUERIES)] for i in range(NEWS_PER_POLL)]
+    try:                                                  # 보유 종목 뉴스는 매번 (악재 매도용)
+        with LOCK:
+            lvq = books()[1]
+        qs += [x for x in (lvq.s["positions"] if lvq else {}) if x not in qs][:6]
+    except Exception:
+        pass
     st["k"] = (k + NEWS_PER_POLL) % len(NEWS_QUERIES)
     srcs = st.setdefault("sources", {})
     heads = (fetch or (lambda q: gather_news(q, srcs)))(qs)
+    day = now.strftime("%Y-%m-%d")
+    if not fetch:
+        try:
+            heads = heads + mover_heads(st, day)
+        except Exception as e:
+            log.info("급등락주 뉴스 실패: %s", e)
     seen = set(st.get("seen", []))
     new = list({h["title"]: h for h in heads if h["title"] not in seen}.values())
     st["seen"] = (st.get("seen", []) + [h["title"] for h in new])[-3000:]
+    st["recent"] = (st.get("recent", []) + [{"ts": h["ts"], "p": h.get("publisher", ""), "t": h["title"][:140]} for h in new])[-150:]
     st["polled"] = time.time()
-    day = now.strftime("%Y-%m-%d")
     if st.get("event_day") != day:
         st["event_day"], st["event_n"] = day, 0
     ds = st.get("today") or {}

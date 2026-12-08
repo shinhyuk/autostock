@@ -886,6 +886,11 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
             + ("<p class=s><b>오늘 가장 가까웠던 뉴스</b> (사건 기준 55% · 종목 매수 기준 60%)<br>"
                + "<br>".join(f"{datetime.fromisoformat(x['ts']).astimezone(KST):%H:%M} · {'사건' if x.get('is_event') else '사건 아님'} "
                              f"{(x.get('confidence') or 0):.0%} · {e(x['headline'][:80])}" for x in near) + "</p>" if near else ""))
+    rec_ = (nst.get("recent") or [])[::-1]
+    if rec_:
+        stat += ("<details class=more><summary>최근 읽은 제목 " + str(len(rec_)) + "개 보기 ▾</summary><section class='card lst'>"
+                 + "".join(f"<div class=it><div class=l><div class=s>{datetime.fromtimestamp(r_['ts'], KST):%m/%d %H:%M} · {e(r_.get('p', ''))}</div>"
+                           f"{e(r_['t'])}</div></div>" for r_ in rec_) + "</section></details>")
     srcs = nst.get("sources") or {}
     ok_n = sum(1 for v in srcs.values() if not v.get("err"))
     src_html = ""
