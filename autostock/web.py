@@ -1113,7 +1113,13 @@ def render_log(cfg, token: str) -> str:
              "<b>국내 매수·매도</b>: 09:00 ~ 15:20 에 1분마다</div>")
     srcs = ""
     for mk, sub in (("미국", "discover"), ("국내", "discover_kr")):
-        sv = (discover.news_state(os.path.join(cfg.data_dir, sub)).get("sources") or {})
+        ns_ = discover.news_state(os.path.join(cfg.data_dir, sub))
+        sv = ns_.get("sources") or {}
+        rc_ = (ns_.get("recent") or [])[::-1]
+        if rc_:
+            srcs += (f"<details class=more><summary>{mk} 최근 읽은 제목 {len(rc_)}개 ▾</summary><section class='card lst'>"
+                     + "".join(f"<div class=it><div class=l><div class=s>{datetime.fromtimestamp(r_['ts'], KST):%m/%d %H:%M} · {e(r_.get('p', ''))}</div>"
+                               f"{e(r_['t'])}</div></div>" for r_ in rc_) + "</section></details>")
         if sv:
             okn = sum(1 for v in sv.values() if not v.get("err"))
             srcs += (f"<details class=more><summary>{mk} 뉴스 출처 {okn}/{len(sv)} 정상 ▾</summary><section class='card lst'>"

@@ -1551,7 +1551,7 @@ def movers(timeout: float = 8) -> list[dict]:
     return list(out.values())
 
 
-def mover_heads(st: dict, day: str, fetch_movers=movers, fetch_news=None) -> list[dict]:
+def mover_heads(st: dict, day: str, fetch_movers=movers, fetch_news=None, src: str = "Yahoo 급등락주") -> list[dict]:
     """12/9 사용자: '전수조사가 맞나' → 고정 종목 뉴스만 보지 않고, 오늘 실제로 크게 움직이는 종목의 뉴스를 찾아 같이 판단."""
     if time.time() - st.get("movers_at", 0) >= MOVERS_EVERY:
         st["movers"], st["movers_at"] = fetch_movers(), time.time()
@@ -1563,10 +1563,12 @@ def mover_heads(st: dict, day: str, fetch_movers=movers, fetch_news=None) -> lis
     for m in todo:
         done["syms"].append(m["symbol"])
         for h in (fetch_news or (lambda q: news_headlines(q, max_age_min=18 * 60)))([m["symbol"]])[:4]:
-            heads.append({**h, "title": f"[{m['symbol']} 오늘 {m['pct']:+.0f}%] {h['title']}",
+            lab = f"{m['name']} {m['symbol']}" if m.get("name") and m["symbol"].isdigit() else m["symbol"]
+            heads.append({**h, "title": f"[{lab} 오늘 {m['pct']:+.0f}%] {h['title']}",
                           "tickers": list(dict.fromkeys([m["symbol"]] + h.get("tickers", [])))[:5]})
     st["mover_done"] = done
-    st.setdefault("sources", {})["Yahoo 급등락주"] = {"at": time.time(), "n": len(st.get("movers") or []), "kept": len(heads), "err": ""}
+    st.setdefault("sources", {})[src] = {"at": time.time(), "n": len(st.get("movers") or []), "kept": len(heads),
+                                         "err": st.get("movers_err", "")}
     return heads
 
 

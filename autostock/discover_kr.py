@@ -347,6 +347,8 @@ ALERT_SYSTEM = """\
 임상 결과·품목허가, 정부 정책·예산의 직접 수혜, 실적 서프라이즈 등)이 있는지 판단하고, 있으면 지금 바로 살 종목을 0~3개 고르세요.
 빨리 사는 게 중요하므로 웹 검색 없이 제목과 알고 있는 지식으로 판단합니다.
 - 이미 며칠 된 이야기, 시황 요약, 의견 기사, 의미 없는 MOU·수상 소식은 사건이 아닙니다. 계약 금액이 매출 대비 작으면 사건이 아닙니다.
+- '[회사명 123456 오늘 +12%]' 처럼 시작하는 제목은 오늘 실제로 크게 움직이는 종목의 기사입니다 (몇 시간 전 기사일 수 있음).
+  그 움직임의 원인이 며칠 더 이어질 재료면 사건으로 보세요 (전일보다 이미 25% 넘게 오른 종목은 서버가 알아서 안 삼).
 - 고를 종목: 공시한 회사나 직접 수혜 기업만. 상한가 근처까지 이미 오른 종목, 시가총액 상위 10위 초대형주, ETF·스팩 제외.
 - 악재도 사건입니다: 시장 전체를 며칠 끌어내릴 분명한 악재(관세·전쟁·북한 도발·반도체 수출 통제·금융 위기 등)면 is_event=true 로 하고
   picks 에 아래 인버스 상품 중 맞는 것을 넣으세요 (이 목록 밖의 ETF는 금지): {INV}
@@ -373,6 +375,29 @@ class KRAlert(BaseModel):
     sells: list[str] = Field(default_factory=list, description="'지금 보유 중' 종목 가운데 이 뉴스(악재) 때문에 지금 팔아야 할 6자리 코드 (없으면 빈 목록)")
 
 
+def kr_movers(broker) -> list[dict]:
+    """12/9 사용자: 국장도 급등주 뉴스 → 증권사 순위 API(상승·하락·거래량 상위)에서 ±5% 넘게 움직인 1,000원 이상 종목."""
+    out = {}
+    for kind in ("up", "down", "volume"):
+        for m in broker.movers(kind)[:30]:
+            if m["price"] >= 1000 and abs(m["pct"]) >= us.MOVER_MIN_PCT:
+                out[m["symbol"]] = {**m, "pct": round(m["pct"], 1)}
+    return list(out.values())
+
+
+def name_news(name_of: dict):
+    """종목 이름으로 구글 뉴스 검색 (최근 18시간). 국내 종목은 야후 뉴스가 거의 없어서."""
+    import urllib.parse
+
+    def f(q):
+        code = q[0]
+        nm = name_of.get(code) or code
+        url = "https://news.google.com/rss/search?" + urllib.parse.urlencode({"q": nm, "hl": "ko", "gl": "KR", "ceid": "KR:ko"})
+        items = us.parse_feed(us._get(url, 8), "구글 뉴스", time.time(), max_age_min=18 * 60)
+        return [{**h, "tickers": [code]} for h in sorted(items, key=lambda h: -h["ts"])]
+    return f
+
+
 def news_watch_on(now: datetime) -> bool:
     now = now.astimezone(KST)
     return trading_day(now.date()) and NEWS_FROM <= (now.hour, now.minute) < CLOSE_T
@@ -384,9 +409,26 @@ def news_step(cfg, folder: str, live_fn, now: datetime, fetch=None, screen=None,
     st = us.news_state(folder)
     srcs = st.setdefault("sources", {})
     heads = (fetch or (lambda: us.gather_news([], srcs, FEEDS, yahoo=False)))()
+    br = _live.get("broker")
+    if not fetch and br is not None and session(now) == "regular":   # 순위 API 는 장중에만 의미 있음
+        try:
+            def fm():
+                try:
+                    m = kr_movers(br)
+                    st["movers_err"] = ""
+                    return m
+                except Exception as e:
+                    st["movers_err"] = type(e).__name__
+                    return st.get("movers") or []
+            day0 = now.astimezone(KST).strftime("%Y-%m-%d")
+            heads = heads + us.mover_heads(st, day0, fm, lambda q: name_news({m["symbol"]: m["name"] for m in st.get("movers") or []})(q),
+                                           src="증권사 급등락주")
+        except Exception as e:
+            log.info("국내 급등락주 뉴스 실패: %s", e)
     seen = set(st.get("seen", []))
     new = list({h["title"]: h for h in heads if h["title"] not in seen}.values())
     st["seen"] = (st.get("seen", []) + [h["title"] for h in new])[-3000:]
+    st["recent"] = (st.get("recent", []) + [{"ts": h["ts"], "p": h.get("publisher", ""), "t": h["title"][:140]} for h in new])[-150:]
     st["polled"] = time.time()
     day = now.astimezone(KST).strftime("%Y-%m-%d")
     ds = st.get("today") or {}

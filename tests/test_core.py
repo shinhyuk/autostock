@@ -2731,3 +2731,18 @@ def test_mover_heads():
     assert [x["title"] for x in h] == ["[AAA 오늘 +30%] AAA news", "[BBB 오늘 -8%] BBB news"] and h[0]["tickers"] == ["AAA"]
     assert dc.mover_heads(st, "2026-12-08", mv, nf) == []                 # 같은 날 같은 종목은 한 번만
     assert st["sources"]["Yahoo 급등락주"]["n"] == 2
+
+
+def test_kr_movers_and_label():
+    from autostock import discover as dc, discover_kr as kr
+    class B:
+        def movers(self, kind):
+            return {"up": [{"symbol": "123456", "name": "가나다", "pct": 18.2, "price": 5000},
+                           {"symbol": "222222", "name": "싼주", "pct": 20.0, "price": 500}],
+                    "down": [{"symbol": "333333", "name": "하락", "pct": -7.0, "price": 9000}],
+                    "volume": [{"symbol": "444444", "name": "보합", "pct": 1.0, "price": 9000}]}[kind]
+    m = kr.kr_movers(B())
+    assert sorted(x["symbol"] for x in m) == ["123456", "333333"]
+    st = {}
+    h = dc.mover_heads(st, "d", lambda: m, lambda q: [{"ts": 1, "publisher": "p", "title": "기사", "tickers": [q[0]]}], src="증권사 급등락주")
+    assert h[0]["title"] == "[가나다 123456 오늘 +18%] 기사" and "증권사 급등락주" in st["sources"]
