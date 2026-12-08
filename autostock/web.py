@@ -692,7 +692,9 @@ details.more>summary{list-style:none;cursor:pointer;font-size:13px;color:var(--m
 .tl .hr{border-top:1px solid var(--line);padding:13px 0}.tl .hr:first-child{border-top:0}.tl .hr .it{border:0;padding:0}
 .tl .px2{margin:6px 0 0 52px;font-size:13px;color:var(--mut);font-variant-numeric:tabular-nums}.tl .px2 b{color:var(--fg);font-weight:650}.tl .px2 b.up{color:var(--up)}.tl .px2 b.dn{color:var(--dn)}
 .tl .plan2{margin:10px 0 0 52px}.bar2{position:relative;height:6px;border-radius:3px;background:var(--track)}
-.bar2 .z{position:absolute;top:0;height:6px;border-radius:3px;background:color-mix(in srgb,var(--up) 22%,transparent)}
+.bar2 .zl,.bar2 .zg{position:absolute;top:0;height:6px}.bar2 .zl{left:0;border-radius:3px 0 0 3px;background:color-mix(in srgb,var(--dn) 28%,transparent)}
+.bar2 .zg{border-radius:0 3px 3px 0;background:color-mix(in srgb,var(--up) 28%,transparent)}
+.lbl2{font-size:11.5px;color:var(--mut);margin-top:3px;font-variant-numeric:tabular-nums}.lbl2 .up{color:var(--up)}.lbl2 .dn{color:var(--dn)}
 .bar2 u{position:absolute;top:-3px;width:2px;height:12px;margin-left:-1px;background:var(--mut);text-decoration:none}
 .bar2 i{position:absolute;top:-4px;width:10px;height:10px;margin-left:-5px;margin-top:1px;border-radius:50%;background:var(--fg);border:2px solid var(--card)}
 .tl .lbl{display:flex;justify-content:space-between;gap:8px;margin-top:6px;font-size:12px;color:var(--mut);font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -788,17 +790,7 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
         px = (f"<div class=px2>산 값 <b>{usd(avg)}</b> → 지금 <b class={cls(r)}>{usd(cur)}</b></div>" if avg and cur else "")
         plan = ""
         if p and cur:
-            base = avg or p["entry"]
-            stop, tgt = p["stop"], p["target"]
-            lock = stop > base                           # 손절선이 산 값 위로 올라옴 → 닿으면 이익 확정(익절)
-            lo = min(stop, base, cur) * 0.98
-            hi = max(tgt, cur, p.get("high", cur)) * 1.02
-            at = lambda x: max(0.0, min(100.0, (x - lo) / (hi - lo) * 100))   # noqa: E731
-            plan = (f"<div class=plan2><div class=bar2><span class=z style='left:{at(stop):.1f}%;width:{at(tgt) - at(stop):.1f}%'></span>"
-                    f"<u style='left:{at(base):.1f}%'></u><i style='left:{at(cur):.1f}%'></i></div>"
-                    f"<div class=lbl><span class={'up' if lock else 'dn'}><span class='bd buy'>AI</span>"
-                    f"{'익절선' if lock else '손절'} {usd(stop)} ({(stop / base - 1) * 100:+.1f}%)</span>"
-                    f"<span>목표 {usd(tgt)} ({(tgt / base - 1) * 100:+.1f}%)</span></div></div>")
+            plan = plan_bar(p["stop"], p["target"], avg or p["entry"], cur, usd)
             rv = (p.get("reviews") or [])[-1:]
             if rv:
                 act = {"hold": "계속 보유", "sell_half": "절반 매도", "sell_all": "전부 매도"}.get(rv[0]["action"], rv[0]["action"])
@@ -1072,10 +1064,8 @@ def render_kr(cfg, lc, view: str) -> str:
             pl = (cur - avg) * h["qty"] if avg and cur else 0.0
             plan = ""
             if p:
-                lock = p["stop"] > p["entry"]
-                plan = (f"<div class=lbl><span class={'up' if lock else 'dn'}><span class='bd buy'>AI</span>"
-                        f"{'익절선' if lock else '손절'} {w(p['stop'])} ({(p['stop'] / p['entry'] - 1) * 100:+.1f}%)</span>"
-                        f"<span>목표 {w(p['target'])} ({(p['target'] / p['entry'] - 1) * 100:+.1f}%)</span></div>")
+                plan = plan_bar(p["stop"], p["target"], avg or p["entry"], cur or p["entry"], w).replace(
+                    "class=plan2", "class=plan2 style='margin-left:0'", 1)    # 국내 줄엔 로고가 없어서 들여쓰기 없음
                 rv = (p.get("reviews") or [])[-1:]
                 if rv:
                     act = {"hold": "계속 보유", "sell_half": "절반 매도", "sell_all": "전부 매도"}.get(rv[0]["action"], rv[0]["action"])
@@ -1189,6 +1179,24 @@ def _meter(c: float, base: float) -> str:
     col = "var(--up)" if c >= base else "var(--mut)"
     return (f"<div class=mt><i style='width:{min(max(c, 0), 1) * 100:.0f}%;background:{col}'></i>"
             f"<u style='left:{base * 100:.0f}%'></u></div>")
+
+
+def plan_bar(stop: float, tgt: float, base: float, cur: float, money) -> str:
+    """보유 종목 손절~목표 막대. 왼쪽 끝 = 손절가, 오른쪽 끝 = 목표가 (양 끝 글자와 위치가 딱 맞게).
+    세로 눈금 = 산 값, 점 = 지금 가격. 산 값 왼쪽은 손실 구간(파랑), 오른쪽은 이익 구간(빨강)."""
+    lock = stop > base                                 # 손절선이 산 값 위로 올라옴 → 닿아도 이익(익절선)
+    span = (tgt - stop) or 1e-9
+    at = lambda x: max(0.0, min(100.0, (x - stop) / span * 100))   # noqa: E731
+    b, c = (0.0 if lock else at(base)), at(cur)
+    out = "" if stop <= cur <= tgt else (" · <b class=dn>손절가 아래</b>" if cur < stop else " · <b class=up>목표가 넘음</b>")
+    return (f"<div class=plan2><div class=bar2><span class=zl style='width:{b:.1f}%'></span>"
+            f"<span class=zg style='left:{b:.1f}%;width:{100 - b:.1f}%'></span>"
+            + ("" if lock else f"<u style='left:{b:.1f}%'></u>") + f"<i style='left:{c:.1f}%'></i></div>"
+            f"<div class=lbl><span class={'up' if lock else 'dn'}><span class='bd buy'>AI</span>"
+            f"{'익절선' if lock else '손절'} {money(stop)} ({(stop / base - 1) * 100:+.1f}%)</span>"
+            f"<span class=up>목표 {money(tgt)} ({(tgt / base - 1) * 100:+.1f}%)</span></div>"
+            f"<div class=lbl2>● 지금 · {'익절선' if lock else '손절'}까지 {(stop / cur - 1) * 100:+.1f}% · 목표까지 {(tgt / cur - 1) * 100:+.1f}%"
+            + ("" if lock else " · │ 산 값") + out + "</div></div>")
 
 
 def _pick_status(p: dict, tr: list[dict], since: str, live_on: bool, min_conf: float, held: set, waiting: set) -> tuple[str, str]:
