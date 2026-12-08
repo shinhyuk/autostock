@@ -64,6 +64,24 @@ def month_cost(folder: str, model: str = "", month: str | None = None) -> tuple[
             pass
     return tot, n
 
+# 12/8 사용자: "인버스 상품도 있으니 악재도 확인하고 구매해" → 시장·업종·초대형주 악재면 아래 인버스 상품을 삼.
+# 레버리지 인버스는 오래 들면 녹으므로 최대 INV_DAYS 일만 보유. (거래대금·시세 확인은 다른 종목과 똑같이 거침)
+INVERSE_US = {"SQQQ": "나스닥100 하락 3배", "PSQ": "나스닥100 하락 1배", "SPXU": "S&P500 하락 3배", "SH": "S&P500 하락 1배",
+              "SOXS": "반도체 하락 3배", "LABD": "바이오 하락 3배", "FAZ": "금융 하락 3배", "TZA": "소형주(러셀2000) 하락 3배",
+              "TSLQ": "테슬라 하락", "NVDQ": "엔비디아 하락", "AAPD": "애플 하락"}
+INVERSE_KR = {"114800": "KODEX 인버스 (코스피200 하락 1배)", "252670": "KODEX 200선물인버스2X (코스피200 하락 2배)",
+              "251340": "KODEX 코스닥150선물인버스 (코스닥 하락 1배)"}
+INV_DAYS = 5
+
+
+def hold_days(sym: str) -> int:
+    return INV_DAYS if sym in INVERSE_US or sym in INVERSE_KR else 84  # = RULE_DAYS
+
+
+def inverse_text(d: dict) -> str:
+    return ", ".join(f"{k}({v})" for k, v in d.items())
+
+
 SYSTEM = """\
 당신은 미국 주식에서 '아직 크게 알려지지 않았지만 앞으로 오를 만한' 종목을 찾는 리서치 담당입니다.
 웹 검색으로 최근 2주 뉴스·공시·발표를 확인하고, 아래 조건을 지켜 후보를 5개 고르세요 (정말 근거가 없을 때만 3개까지 줄이고, 약한 근거는 확신도를 낮게).
@@ -73,6 +91,8 @@ SYSTEM = """\
 - 최근 1년 안에 상장한 기업 중 사업이 빠르게 크는 곳
 - 새로 뜨는 테마(뇌-컴퓨터 인터페이스, AI 인프라·전력, 우주, 양자, 원전·SMR, 로봇 등)의 초기 수혜주
 - 이미 시가총액이 매우 큰 유명 기업(엔비디아·애플 등)과 레버리지 ETF, 장외(OTC) 종목은 제외
+- 예외: 시장·업종 전체에 분명한 악재가 보이면 후보 하나를 인버스 상품으로 할 수 있음 (최대 5일 보유). 쓸 수 있는 것만:
+  {INV}
 
 규칙:
 - 미국 거래소(NYSE·NASDAQ·NYSE American) 상장 종목의 티커만. 주가 2달러 이상, 하루 거래대금이 충분한 종목
@@ -83,7 +103,7 @@ SYSTEM = """\
 - 검색은 뉴스·공시 확인에만 쓰세요. 현재가를 찾으려고 검색하지 마세요: 가격(buy_below·stop·target)은 아는 범위에서 대략 적으면
   되고, 서버가 실제 시세로 다시 맞춥니다. 티커만은 정확해야 합니다.
 - confidence 는 '보유 기간 안에 손절가보다 목표가에 먼저 닿을 확률'. 부풀리지 말 것 (0.5 미만이면 사지 않음)
-- scores 4개(0~10)를 반드시 채우고, confidence 가 그 점수와 맞게: 재료·신선도·근거가 높고 위험이 낮을수록 높게"""
+- scores 4개(0~10)를 반드시 채우고, confidence 가 그 점수와 맞게: 재료·신선도·근거가 높고 위험이 낮을수록 높게""".replace("{INV}", inverse_text(INVERSE_US))
 
 
 class Scores(BaseModel):
@@ -191,6 +211,7 @@ def ask_claude(model: str, context: str, client=None, system: str = SYSTEM, fmt=
 #   목표가에서 파는 것보다 '최고가에서 4×ATR 내려오면 파는 추적 손절'이 가장 많이 벌었다 (거래당 +5.2% vs 목표 +8% 고정 ≈0%).
 #   첫 손절은 3×ATR (2×ATR 보다 나음), 최대 60거래일(약 84일) 보유. 같은 위험(손절까지 잃는 돈) 기준으로 금액을 조절.
 RULE_K, RULE_S0, RULE_DAYS = 4.0, 3.0, 84
+
 STOP_MIN, STOP_MAX, RISK_REF = 0.08, 0.25, 0.18
 
 
@@ -361,7 +382,7 @@ class Book:
         self.s["positions"][sym] = {"qty": qty, "entry": entry, "stop": pl["stop"], "stop0": pl["stop"], "atr": pl["atr"],
                                     "high": max(entry, last), "plan": "trail",
                                     "target": info.get("target") or round(last * (1 + 2 * pl["stop_pct"]), 4),
-                                    "ts": now.isoformat(), "until": (now + timedelta(days=RULE_DAYS)).isoformat(),
+                                    "ts": now.isoformat(), "until": (now + timedelta(days=hold_days(sym))).isoformat(),
                                     "thesis": info.get("thesis", ""), "theme": info.get("theme", ""), "adopted": why}
         self.s["cash"] -= qty * entry
         self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "buy", "symbol": sym, "qty": qty, "price": entry, "note": why})
@@ -594,7 +615,7 @@ class Book:
                         if plan:                              # 실제 산 값으로 다시 계산
                             pl = rule_plan(entry, plan["atr"] / last if last else None)
                             pos.update(plan="trail", stop=pl["stop"], stop0=pl["stop"], atr=pl["atr"], high=entry,
-                                       until=(now + timedelta(days=RULE_DAYS)).isoformat())
+                                       until=(now + timedelta(days=hold_days(sym))).isoformat())
                         self.s["positions"][sym] = pos
                         self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "buy", "symbol": sym, "qty": qty, "price": entry})
                     self.s["orders"].remove(o)
@@ -1393,7 +1414,9 @@ FEEDS = (                        # (이름, 주소, 키워드로 거를지) — 
 WIRE_WORDS = re.compile(r"\b(?:contracts?|award(?:s|ed)?|acqui\w*|merger|definitive agreement|tender offer|FDA|approv\w*|clearance|"
                         r"breakthrough|Department of|DoD|Pentagon|Army|Navy|Air Force|Space Force|NASA|DARPA|government|federal|"
                         r"partnership|strategic|collaboration|record|guidance|raises|exclusive|tariffs?|executive order|"
-                        r"buyback|repurchase|nuclear|quantum|AI)\b", re.I)
+                        r"buyback|repurchase|nuclear|quantum|AI|"
+                        r"lawsuit|probe|investigation|subpoena|recall|downgrade|offering|dilut\w*|bankrupt\w*|default|delist\w*|halt\w*|"
+                        r"warning|cuts?|layoffs?|sanctions?|export controls?|ban|tariff|miss(?:es|ed)?|plunge\w*|resign\w*|fraud)\b", re.I)
 TICKER_RE = re.compile(r"\((?:NASDAQ|Nasdaq|NYSE American|NYSE Arca|NYSE|Cboe BZX|CBOE)\s*:\s*([A-Z][A-Z.]{0,5})\)")
 LOCK = threading.RLock()         # 장부(state.json)를 읽고 고치고 저장하는 동안 다른 스레드가 끼지 않게
 
@@ -1405,9 +1428,12 @@ ALERT_SYSTEM = """\
 - 고를 종목: 그 사건의 직접 당사자나 직접 수혜 기업만 (발표한 회사, 계약을 따낸 회사, 규제·정책의 직접 수혜 업종 대표 종목).
   제목 끝 [티커]는 기사에 나온 종목. 인수되는 회사는 인수 가격 근처에서 멈추므로 제외. 레버리지 ETF·장외(OTC)·주가 2달러 미만 제외.
 - confidence: '몇 시간~며칠 안에 오른다'는 확신 0~1. 애매하면 0.6 미만. 사건이 아니면 is_event=false, picks 는 빈 목록.
+- 악재도 사건입니다: 시장 전체·업종·초대형주를 며칠 끌어내릴 분명한 악재(관세·규제·전쟁·대형 실적 쇼크·반도체 수출 통제 등)면
+  is_event=true 로 하고, picks 에 아래 인버스 상품 중 맞는 것을 넣으세요 (이 목록 밖의 레버리지·인버스 ETF는 금지).
+  인버스 상품: {INV}
 - sells: 메시지 끝의 '지금 보유 중' 종목에 대한 분명한 악재(실적 쇼크·소송·규제·계약 취소·유상증자·경영진 문제 등)가 있으면 그 티커.
   애매하거나 관련 없으면 빈 목록. 사건이 아니어도(is_event=false) sells 는 채울 수 있음.
-- 모든 설명은 한국어."""
+- 모든 설명은 한국어.""".replace("{INV}", inverse_text(INVERSE_US))
 
 
 class FastPick(BaseModel):
@@ -1633,7 +1659,9 @@ def event_picks(alert: Alert, quote_fn=chart, atr_fn=None) -> EventPicks:
             continue
         last = d["bars"][-1][4]
         sp = rule_plan(last, (atr_fn or atr_pct)(sym))["stop_pct"]
-        out.append(Pick(symbol=sym, name=fp.name, theme="속보", thesis=f"[속보] {fp.reason}", buy_below=round(last, 4),
+        inv = sym in INVERSE_US or sym in INVERSE_KR
+        out.append(Pick(symbol=sym, name=fp.name, theme="속보 인버스" if inv else "속보", thesis=f"[속보{' 악재→인버스' if inv else ''}] {fp.reason}",
+                        buy_below=round(last, 4),
                         stop=round(last * (1 - sp), 4), target=round(last * (1 + 2 * sp), 4), confidence=fp.confidence,
                         horizon_days=10))
     return EventPicks(market_note=f"[속보] {alert.headline}", picks=out)

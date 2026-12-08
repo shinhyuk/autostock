@@ -2615,7 +2615,7 @@ def test_activity_log_tab(tmp_path):
     (d / "discover" / "picks.jsonl").write_text(_j.dumps({"ts": "2026-12-07T09:45:00-05:00", "note": "AI 전력", "usage": {"usd": 0.08},
         "picks": [{"symbol": "AAA", "ok": True, "confidence": .7}, {"symbol": "BBB", "ok": False}]}) + "\n"
         + _j.dumps({"ts": "2026-12-07T10:45:00-05:00", "error": "APIError: 529"}) + "\n")
-    (d / "discover" / "news.jsonl").write_text(_j.dumps({"ts": "2026-12-07T09:50:00-05:00", "kind": "alert", "n_heads": 4, "is_event": False, "sec": 3}) + "\n")
+    (d / "discover" / "news.jsonl").write_text(_j.dumps({"ts": "2026-12-07T09:50:00-05:00", "kind": "alert", "n_heads": 4, "is_event": True, "confidence": .7, "headline": "h", "sec": 3}) + "\n")
     (d / "discover_live" / "trades.jsonl").write_text(
         _j.dumps({"ts": "2026-12-07T09:46:00-05:00", "kind": "queue", "symbol": "AAA", "confidence": .7, "why": "x"}) + "\n"
         + _j.dumps({"ts": "2026-12-07T09:47:00-05:00", "kind": "block", "symbol": "AAA", "why": "주문 가능한 돈 없음"}) + "\n")
@@ -2708,3 +2708,15 @@ def test_skip_reasons():
     g = [r if r["symbol"] != "UP" else {**r, "hard": "chased", "why": "전일보다 이미 20% 올라 안 삼"} for r in rows]
     sk = dc.skip_reasons(rows, g, live, ["A"], .6)
     assert "A" not in sk and sk["HELD"] == "이미 보유·주문 중" and "기준 60%" in sk["LOW"] and "20%" in sk["UP"]
+
+
+def test_inverse_hold_days_and_prompt():
+    from autostock import discover as dc, discover_kr as kr
+    assert dc.hold_days("SQQQ") == dc.INV_DAYS and dc.hold_days("114800") == dc.INV_DAYS and dc.hold_days("ABC") == dc.RULE_DAYS
+    assert "SQQQ" in dc.ALERT_SYSTEM and "SOXS" in dc.SYSTEM and "114800" in kr.ALERT_SYSTEM and "{INV}" not in kr.SYSTEM
+    assert dc.WIRE_WORDS.search("Company announces public offering") and kr.KR_WORDS.search("유상증자 결정")
+    a = dc.Alert(is_event=True, headline="h", why="w", confidence=.8,
+                 picks=[dc.FastPick(symbol="SQQQ", name="x", reason="r", confidence=.7)])
+    q = lambda sym, rng="5d", interval="5m", **k: {"meta": {}, "bars": [(1, 10, 10, 10, 10, 1)]}
+    ep = dc.event_picks(a, q, lambda s_: .05)
+    assert ep.picks[0].theme == "속보 인버스" and "악재" in ep.picks[0].thesis
