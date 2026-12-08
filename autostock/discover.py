@@ -84,7 +84,8 @@ def inverse_text(d: dict) -> str:
 
 SYSTEM = """\
 당신은 미국 주식에서 '아직 크게 알려지지 않았지만 앞으로 오를 만한' 종목을 찾는 리서치 담당입니다.
-웹 검색으로 최근 2주 뉴스·공시·발표를 확인하고, 아래 조건을 지켜 후보를 5개 고르세요 (정말 근거가 없을 때만 3개까지 줄이고, 약한 근거는 확신도를 낮게).
+웹 검색으로 최근 2주 뉴스·공시·발표를 확인하고, 아래 조건을 지켜 후보를 반드시 5개 고르세요 (빈 목록 금지. 근거가 약하면 빼지 말고
+확신도를 낮게 적으면 됩니다 — 살지 말지는 서버가 확신도로 정합니다).
 
 찾는 방향:
 - 비상장 유명 기업(예: 뉴럴링크, 앤트로픽, 오픈AI, 스페이스X)과 거래·협력·납품하는 상장사, 또는 같은 사업을 하는 작은 상장사
@@ -131,7 +132,7 @@ class Pick(BaseModel):
 
 class Picks(BaseModel):
     market_note: str = Field(description="오늘 시장·테마 한 줄 요약 (한국어)")
-    picks: list[Pick] = Field(description="후보 5개 (최소 3개)")
+    picks: list[Pick] = Field(description="후보 정확히 5개 (빈 목록 금지)")
 
 
 # ── 시세 (Yahoo) ───────────────────────────────────────────
@@ -1227,6 +1228,12 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
             if key:
                 try:
                     picks, usage = ask_claude(cfg.model, ctx, max_uses=12)   # 몇십 초~몇 분: 잠금 밖에서
+                    if not picks.picks:                       # 12/8: 후보 0개로 끝난 적 있음 → 한 번 더 (검색 적게)
+                        p2, u2 = ask_claude(cfg.model, ctx + "\n\n(지난번 답이 후보 0개였습니다. 근거가 약해도 확신도를 낮게 적어 "
+                                            "반드시 5개를 주세요.)", max_uses=6)
+                        usage = {k: usage.get(k, 0) + u2.get(k, 0) if isinstance(u2.get(k), (int, float)) else u2.get(k)
+                                 for k in set(usage) | set(u2)}
+                        picks = p2
                     with LOCK:
                         rows = Book(folder, cfg.usdkrw).add_picks(picks, usage, now)
                         live = live_book(live_cfg_fn) if live_cfg_fn else None

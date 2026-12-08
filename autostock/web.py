@@ -857,9 +857,13 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
     evs, polled = [], None
     try:
         with open(os.path.join(folder, "news.jsonl"), encoding="utf-8") as f:
-            evs = [x for x in (json.loads(l) for l in f if l.strip()) if x.get("kind") == "event"]
+            allr = [json.loads(l) for l in f if l.strip()]
+        evs = [x for x in allr if x.get("kind") == "event"]
+        today_s = datetime.now(ET).strftime("%Y-%m-%d")
+        near = sorted((x for x in allr[-3000:] if x.get("kind") == "alert" and x["ts"][:10] == today_s and x.get("headline")),
+                      key=lambda x: -(x.get("confidence") or 0))[:3]
     except (FileNotFoundError, ValueError):
-        pass
+        near = []
     nst = discover.news_state(folder)
     polled = nst.get("polled")
     today_ev = [x for x in evs if x["ts"][:10] == datetime.now(ET).strftime("%Y-%m-%d")]
@@ -878,7 +882,10 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
     stat = (f"<p class=s>오늘(미국 날짜) 새 제목 {ds.get('heads', 0)}개 읽음 · AI 판단 {ds.get('judged', 0)}번"
             f" · 살 만한 사건 {len(today_ev)}건"
             + (f" · <span class='bd loss'>판단 실패 {ds['fail']}번 ({e(ds.get('err') or '')})</span>" if ds.get("fail") else "")
-            + f"<br>감시 시간: 한국 18:00 ~ 다음날 10:00 (미국 프리장~애프터장)</p>")
+            + f"<br>감시 시간: 한국 18:00 ~ 다음날 10:00 (미국 프리장~애프터장)</p>"
+            + ("<p class=s><b>오늘 가장 가까웠던 뉴스</b> (사건 기준 55% · 종목 매수 기준 60%)<br>"
+               + "<br>".join(f"{datetime.fromisoformat(x['ts']).astimezone(KST):%H:%M} · {'사건' if x.get('is_event') else '사건 아님'} "
+                             f"{(x.get('confidence') or 0):.0%} · {e(x['headline'][:80])}" for x in near) + "</p>" if near else ""))
     srcs = nst.get("sources") or {}
     ok_n = sum(1 for v in srcs.values() if not v.get("err"))
     src_html = ""
@@ -917,7 +924,9 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
                          f"<div class=th2>{e(p.get('thesis', ''))}</div></div><div class=r>{bd}</div></div>")
         when = datetime.fromisoformat(last["ts"]).astimezone(KST)
         tag = " · 속보" if str(last.get("note", "")).startswith("[속보]") else ""
-        pk.append(f"<h2>최근 추천 · {when:%m/%d %H:%M}{tag}</h2><section class='card lst'>{''.join(items) or '<div class=it><span class=s>후보 없음</span></div>'}</section>")
+        empty = (f"<div class=it><span class=s>후보 없음 · AI 메모: {e(str(last.get('note') or '없음')[:200])}"
+                 f" · 검색 {(last.get('usage') or {}).get('search', '?')}번</span></div>")
+        pk.append(f"<h2>최근 추천 · {when:%m/%d %H:%M}{tag}</h2><section class='card lst'>{''.join(items) or empty}</section>")
 
     # 추천 성적
     tr = discover.load_track(folder)

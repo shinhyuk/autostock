@@ -249,6 +249,11 @@ def loop(cfg_fn, stop: threading.Event, every: float = 60, live_cfg_fn=None) -> 
                 folder = book.dir
                 try:
                     picks, usage = us.ask_claude(cfg.model, ctx, system=SYSTEM, fmt=KRPicks, max_uses=12)
+                    if not picks.picks:                       # 후보 0개면 한 번 더 (검색 적게)
+                        picks, u2 = us.ask_claude(cfg.model, ctx + "\n\n(지난번 답이 후보 0개였습니다. 근거가 약해도 확신도를 낮게 "
+                                                  "적어 반드시 5개를 주세요.)", system=SYSTEM, fmt=KRPicks, max_uses=6)
+                        usage = {k: (usage.get(k, 0) + u2.get(k, 0)) if isinstance(u2.get(k), (int, float)) else u2.get(k)
+                                 for k in set(usage) | set(u2)}
                     picks = normalize(picks)
                     with us.LOCK:
                         rows = paper_book(cfg).add_picks(picks, usage, now, chart)
