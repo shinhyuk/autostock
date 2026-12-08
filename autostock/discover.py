@@ -563,6 +563,8 @@ class Book:
                             o["err"] = o.get("err") or "주문 가능한 돈 없음"
                             o["tried"] = time.time()
                             continue
+                        if o.get("err") == "주문 가능한 돈 없음" or str(o.get("err", "")).startswith("주문 가능 금액 조회 실패"):
+                            o.pop("err", None)                # 돈이 생겼으면 화면의 '돈 없음' 표시를 지움
                         cap = sum(p_["qty"] * prices.get(s_, self.s.get("prices", {}).get(s_, p_["entry"]))
                                   for s_, p_ in self.s["positions"].items()) + power
                         amount = min(cap * self.frac * mult, cap * MAX_ONE_FRAC, power * CASH_USE)
