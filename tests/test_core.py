@@ -2762,4 +2762,4 @@ def test_decision_section_only_real_holdings(tmp_path):
         {"ts": ts, "kind": "pre_review", "symbol": "GONE", "action": "hold", "reason": "x"},
         {"ts": ts, "kind": "sell", "symbol": "RKLB", "why": "계좌에 없음"})) + "\n")
     h = web.decision_section("미국", str(fd), str(ld), True, lambda v: f"${v}", None, now, ET_, .5)
-    assert "AAA" in h and "오늘 따로 판단 없음" in h and "GONE" not in h and "RKLB" in h and "팖" in h
+    assert "AAA" in h and "오늘 따로 판단 없음" in h and "GONE" not in h and "RKLB" not in h      # 판 종목은 안 보임

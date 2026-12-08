@@ -1227,13 +1227,12 @@ def decision_section(mk: str, folder: str, live_dir: str, live_on: bool, money, 
     for t in holdd:
         if t["symbol"] in cur_pos:
             sells[t["symbol"]] = t
-    sold_today = {t["symbol"]: t for t in tr if t.get("kind") == "sell" and t["ts"] >= day0 and t["symbol"] not in cur_pos}
-    n_sell = sum(1 for t in sells.values() if t.get("action", "sell_all") != "hold") + len(sold_today)
+    n_sell = sum(1 for t in sells.values() if t.get("action", "sell_all") != "hold")   # 판 종목은 보유 판단에 안 보임 (지난 매매는 '내 현황')
     when = f"{datetime.fromisoformat(last['ts']).astimezone(KST):%m/%d %H:%M} 장전 판단" if last else "장전 판단 아직 없음"
     h = [f"<h2>{mk} · {when}</h2>"]
     h.append(f"<section class='card dsum'><div><div class=k>사기로 함</div><div class=v>{len(buy)}</div></div>"
              f"<div><div class=k>안 삼</div><div class=v>{len(skip)}</div></div>"
-             f"<div><div class=k>팔기로 함·판 것</div><div class=v>{n_sell}</div></div></section>")
+             f"<div><div class=k>보유 중 팔기로 함</div><div class=v>{n_sell}</div></div></section>")
     h.append(f"<p class=dsub>기준: 확신(목표가에 손절가보다 먼저 닿을 확률) <b>{min_conf:.0%}</b> 이상이면 높은 순으로 3개까지 삼"
              + (f" · 다음 판단 {nxt:%m/%d %H:%M}" if nxt else "")
              + (f"<br>속보 감시: 오늘 제목 {ds.get('heads', 0)}개 읽음 → AI 판단 {ds.get('judged', 0)}번 → 사건 {len(evs)}건" if ds else "")
@@ -1287,9 +1286,6 @@ def decision_section(mk: str, folder: str, live_dir: str, live_on: bool, money, 
             rows += (f"<div class=it><div class=l><b>{nm}</b> <span class=s>오늘 따로 판단 없음</span>"
                      f"<div class=th2>손절 {money(pos['stop'])} · 목표 {money(pos['target'])} 에서 자동으로 지킴</div></div>"
                      f"<div class=r><span class=bd>보유</span></div></div>")
-    for s_, t in sold_today.items():
-        rows += (f"<div class=it><div class=l><b>{e(s_)}</b> <span class=s>{datetime.fromisoformat(t['ts']).astimezone(KST):%H:%M}</span>"
-                 f"<div class=th2>{e(str(t.get('why') or '')[:120])}</div></div><div class=r><span class='bd loss'>팖</span></div></div>")
     if rows:
         h.append(f"<h3 class=dh>보유 종목 판단</h3><section class='card lst'>{rows}</section>")
     ev_rows = ""
