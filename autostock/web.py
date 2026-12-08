@@ -865,7 +865,9 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
     today_ev = [x for x in evs if x["ts"][:10] == datetime.now(ET).strftime("%Y-%m-%d")]
     items = "".join(f"<div class=it><div class=l><b>{e(x['headline'][:90])}</b>"
                     f"<div class=s>{datetime.fromisoformat(x['ts']).astimezone(KST):%m/%d %H:%M} · 후보 {e(', '.join(x.get('picks') or []) or '없음')}"
-                    + (f" · {x['sec']:.0f}초 만에 판단" if x.get("sec") is not None else "") + "</div></div>"
+                    + (f" · {x['sec']:.0f}초 만에 판단" if x.get("sec") is not None else "") + "</div>"
+                    + "".join(f"<div class=s>{e(k)}" + (f" 확신 {(x.get('conf') or {}).get(k):.0%}" if (x.get('conf') or {}).get(k) is not None else "")
+                              + f" → 안 산 이유: {e(v)}</div>" for k, v in (x.get("skip") or {}).items()) + "</div>"
                     + "<div class=r>" + ("".join("<span class='bd buy'>" + e(b) + "</span> " for b in x.get("bought") or []) or "<span class=bd>안 삼</span>") + "</div></div>"
                     for x in evs[-5:][::-1])
     head = (f"속보 감시 · {datetime.fromtimestamp(polled, KST):%m/%d %H:%M:%S} 확인" if polled
@@ -995,7 +997,8 @@ def _tail(path: str, n: int = 400) -> list[dict]:
 def _news_row(add, mk, r, alerts_ok):
     if r.get("kind") == "event":
         add(r["ts"], mk, "속보 사건", f"{r.get('headline', '')[:90]} → 후보 {', '.join(r.get('picks') or []) or '없음'}"
-            f" · 매수 {', '.join(r.get('bought') or []) or '안 함'}", "win" if r.get("bought") else "")
+            f" · 매수 {', '.join(r.get('bought') or []) or '안 함'}"
+            + "".join(f" · {k} 안 산 이유: {v}" for k, v in (r.get("skip") or {}).items()), "win" if r.get("bought") else "")
     elif r.get("kind") == "alert" and alerts_ok:
         add(r["ts"], mk, "속보 판단", f"새 제목 {r.get('n_heads', 0)}개 → "
             + (f"사건 (확신 {r.get('confidence', 0):.0%}): {r.get('headline', '')[:70]}" if r.get("is_event") else "사건 아님")

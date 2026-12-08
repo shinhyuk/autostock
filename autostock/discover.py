@@ -1561,6 +1561,31 @@ def chase_guard(rows: list[dict], quote_fn=chart) -> list[dict]:
     return out
 
 
+def skip_reasons(rows: list[dict], guarded: list[dict], live, bought: list[str], min_conf: float) -> dict:
+    """속보 후보마다 실계좌에서 안 산 이유 (화면 표시용)."""
+    g = {r["symbol"]: r for r in guarded}
+    out = {}
+    for r in rows:
+        sym = r["symbol"]
+        if sym in bought:
+            continue
+        x = g.get(sym, r)
+        c = r.get("confidence") or 0
+        if live is None:
+            out[sym] = "실매매 꺼짐"
+        elif sym in live.s["positions"] or any(o["symbol"] == sym for o in live.s["orders"]):
+            out[sym] = "이미 보유·주문 중"
+        elif x.get("hard"):
+            out[sym] = str(x.get("why") or x["hard"])[:40]
+        elif not x.get("last"):
+            out[sym] = "시세 없음"
+        elif c < min_conf:
+            out[sym] = f"확신 {c:.0%} < 기준 {min_conf:.0%}"
+        else:
+            out[sym] = "한 번에 3개까지라 순서 밀림"
+    return out
+
+
 def news_state(folder: str) -> dict:
     try:
         with open(os.path.join(folder, "news_state.json"), encoding="utf-8") as f:
@@ -1676,14 +1701,17 @@ def news_step(cfg, folder: str, books, now: datetime, fetch=None, screen=None, q
     with LOCK:
         book, live = books()
         rows = book.add_picks(picks, {"usd": 0}, now, quote_fn)
-        bought = []
+        bought, guarded = [], rows
         if live:
-            bought = buy_now(chase_guard(rows, quote_fn), live, now, n=3, min_conf=FAST_MIN_CONF)
+            guarded = chase_guard(rows, quote_fn)
+            bought = buy_now(guarded, live, now, n=3, min_conf=FAST_MIN_CONF)
             if bought and tradable(now) == "regular":       # 실계좌 주문은 정규장에서 바로 (시간외 속보는 대기 주문 → 개장 때 판단)
                 live.step(now, lambda sym, rng="5d", interval="5m": quote_fn(sym, rng, interval, prepost=True))
     _log(folder, "news.jsonl", {"ts": now.isoformat(), "kind": "event", "headline": alert.headline, "picks": [r["symbol"] for r in rows],
                                 "bought": bought, "news_ts": first, "sec": round(time.time() - t0, 1),
-                                "reasons": {p.symbol: p.thesis for p in picks.picks}})
+                                "reasons": {p.symbol: p.thesis for p in picks.picks},
+                                "conf": {r["symbol"]: r.get("confidence") for r in rows},
+                                "skip": skip_reasons(rows, guarded, live, bought, FAST_MIN_CONF)})
     return {"alert": alert.model_dump(), "bought": bought}
 
 

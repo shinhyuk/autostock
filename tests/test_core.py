@@ -2698,3 +2698,13 @@ def test_paper_dup_still_buys_live_and_skip_reason(tmp_path):
     live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 5)
     assert dc.buy_now(rows, live, now) == ["LLY"]                     # 가상 기록에 있어도 실계좌엔 없으면 삼
     assert web.live_skip(rows[0], .5) == "" and "기준 50%" in web.live_skip({**rows[0], "confidence": .4}, .5)
+
+
+def test_skip_reasons():
+    from autostock import discover as dc
+    live = dc.Book(str(__import__("tempfile").mkdtemp()), 1400, 1_000_000, 0.2, 5)
+    live.s["positions"]["HELD"] = {"qty": 1}
+    rows = [{"symbol": s_, "confidence": c, "last": 10, "hard": ""} for s_, c in (("A", .7), ("HELD", .9), ("LOW", .5), ("UP", .8))]
+    g = [r if r["symbol"] != "UP" else {**r, "hard": "chased", "why": "전일보다 이미 20% 올라 안 삼"} for r in rows]
+    sk = dc.skip_reasons(rows, g, live, ["A"], .6)
+    assert "A" not in sk and sk["HELD"] == "이미 보유·주문 중" and "기준 60%" in sk["LOW"] and "20%" in sk["UP"]

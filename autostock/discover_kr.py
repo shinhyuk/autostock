@@ -428,15 +428,18 @@ def news_step(cfg, folder: str, live_fn, now: datetime, fetch=None, screen=None,
     with us.LOCK:
         live = live_fn()
         rows = [{**p.model_dump(), "last": p.buy_below, "hard": "", "ok": True} for p in picks.picks]
-        bought = []
+        bought, guarded = [], rows
         if live:
             rows = verify_names(rows, (name_fn or _live["broker"].name))
-            bought = us.buy_now(us.chase_guard(rows, quote_fn), live, now, n=3, min_conf=us.FAST_MIN_CONF)
+            guarded = us.chase_guard(rows, quote_fn)
+            bought = us.buy_now(guarded, live, now, n=3, min_conf=us.FAST_MIN_CONF)
             if bought and session(now) == "regular":
                 live.step(now, quote_fn)
     us._log(folder, "news.jsonl", {"ts": now.isoformat(), "kind": "event", "headline": alert.headline, "picks": [r["symbol"] for r in rows],
                                    "bought": bought, "news_ts": first, "sec": round(time.time() - t0, 1),
-                                   "reasons": {p.symbol: p.thesis for p in picks.picks}})
+                                   "reasons": {p.symbol: p.thesis for p in picks.picks},
+                                   "conf": {r["symbol"]: r.get("confidence") for r in rows},
+                                   "skip": us.skip_reasons(rows, guarded, live, bought, us.FAST_MIN_CONF)})
     return {"alert": alert.model_dump(), "bought": bought}
 
 
