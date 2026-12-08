@@ -853,117 +853,20 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
     elif lb:
         out.append("<h2>지난 매매</h2><section class='card tl'><div class=it><span class=s>아직 없음</span></div></section>")
 
-    # 속보 감시
-    evs, polled = [], None
-    try:
-        with open(os.path.join(folder, "news.jsonl"), encoding="utf-8") as f:
-            allr = [json.loads(l) for l in f if l.strip()]
-        evs = [x for x in allr if x.get("kind") == "event"]
-        today_s = datetime.now(ET).strftime("%Y-%m-%d")
-        near = sorted((x for x in allr[-3000:] if x.get("kind") == "alert" and x["ts"][:10] == today_s and x.get("headline")),
-                      key=lambda x: -(x.get("confidence") or 0))[:3]
-    except (FileNotFoundError, ValueError):
-        near = []
-    nst = discover.news_state(folder)
-    polled = nst.get("polled")
-    today_ev = [x for x in evs if x["ts"][:10] == datetime.now(ET).strftime("%Y-%m-%d")]
-    items = "".join(f"<div class=it><div class=l><b>{e(x['headline'][:90])}</b>"
-                    f"<div class=s>{datetime.fromisoformat(x['ts']).astimezone(KST):%m/%d %H:%M} · 후보 {e(', '.join(x.get('picks') or []) or '없음')}"
-                    + (f" · {x['sec']:.0f}초 만에 판단" if x.get("sec") is not None else "") + "</div>"
-                    + "".join(f"<div class=s>{e(k)}" + (f" 확신 {(x.get('conf') or {}).get(k):.0%}" if (x.get('conf') or {}).get(k) is not None else "")
-                              + f" → 안 산 이유: {e(v)}</div>" for k, v in (x.get("skip") or {}).items()) + "</div>"
-                    + "<div class=r>" + ("".join("<span class='bd buy'>" + e(b) + "</span> " for b in x.get("bought") or []) or "<span class=bd>안 삼</span>") + "</div></div>"
-                    for x in evs[-5:][::-1])
-    head = (f"속보 감시 · {datetime.fromtimestamp(polled, KST):%m/%d %H:%M:%S} 확인" if polled
-            else f"속보 감시 · 장 시간에 {discover.NEWS_EVERY}초마다")
-    ds = nst.get("today") or {}
-    if ds.get("day") != datetime.now(ET).strftime("%Y-%m-%d"):
-        ds = {}
-    stat = (f"<p class=s>오늘(미국 날짜) 새 제목 {ds.get('heads', 0)}개 읽음 · AI 판단 {ds.get('judged', 0)}번"
-            f" · 살 만한 사건 {len(today_ev)}건"
-            + (f" · <span class='bd loss'>판단 실패 {ds['fail']}번 ({e(ds.get('err') or '')})</span>" if ds.get("fail") else "")
-            + f"<br>감시 시간: 한국 18:00 ~ 다음날 10:00 (미국 프리장~애프터장)</p>"
-            + ("<p class=s><b>오늘 가장 가까웠던 뉴스</b> (사건 기준 55% · 종목 매수 기준 60%)<br>"
-               + "<br>".join(f"{datetime.fromisoformat(x['ts']).astimezone(KST):%H:%M} · {'사건' if x.get('is_event') else '사건 아님'} "
-                             f"{(x.get('confidence') or 0):.0%} · {e(x['headline'][:80])}" for x in near) + "</p>" if near else ""))
-    rec_ = (nst.get("recent") or [])[::-1]
-    if rec_:
-        stat += ("<details class=more><summary>최근 읽은 제목 " + str(len(rec_)) + "개 보기 ▾</summary><section class='card lst'>"
-                 + "".join(f"<div class=it><div class=l><div class=s>{datetime.fromtimestamp(r_['ts'], KST):%m/%d %H:%M} · {e(r_.get('p', ''))}</div>"
-                           f"{e(r_['t'])}</div></div>" for r_ in rec_) + "</section></details>")
-    srcs = nst.get("sources") or {}
-    ok_n = sum(1 for v in srcs.values() if not v.get("err"))
-    src_html = ""
-    if srcs:
-        src_html = ("<details class=more><summary>뉴스 출처 " + f"{ok_n}/{len(srcs)} 정상 · {discover.NEWS_EVERY}초마다 ▾</summary>"
-                    "<section class='card lst'>" + "".join(
-                        f"<div class=it><div class=l><b>{e(n_)}</b></div><div class=r>"
-                        + (f"<span class='bd loss'>안 됨 · {e(v['err'])}</span>" if v.get("err") else
-                           f"<span class=s>최근 {v.get('n', 0)}건 · 볼 것 {v.get('kept', 0)}건</span>") + "</div></div>"
-                        for n_, v in srcs.items()) + "</section></details>")
-    pk.append(f"<h2>{head}</h2>" + stat + (f"<section class='card lst'>{items}</section>" if items else "") + src_html)
-
-    # 최근 추천 (마지막 회차)
-    last = next((r for r in book_last(folder) if not r.get("error")), None)
-    if last:
-        held = set(st["positions"]); waiting = {o["symbol"] for o in st["orders"]}
-        bought = {t["symbol"] for t in trades if t.get("kind") == "buy" and t["ts"] >= last["ts"]}
-        why_short = {"price": "$2 미만", "liquidity": "거래 적음", "nodata": "시세 없음"}
-        items = []
-        for p in sorted(last["picks"], key=lambda x: -x.get("confidence", 0)):
-            sym = p["symbol"]
-            if sym in held or sym in bought:
-                bd = "<span class='bd buy'>매수</span>"
-            elif sym in waiting:
-                bd = "<span class='bd wait'>주문 중</span>"
-            elif p.get("hard"):
-                bd = f"<span class=bd>{why_short.get(p['hard'], '제외')}</span>"
-            elif p.get("confidence", 0) < discover.MIN_CONF:
-                bd = "<span class=bd>확신 낮음</span>"
-            else:
-                bd = "<span class=bd>안 삼</span>"
-            px = f"${p['last']:.2f}" if p.get("last") else "–"
-            items.append(f"<div class=it><div class=l><b>{e(sym)}</b> <span class=s>{e(p.get('theme', ''))}</span>"
-                         f"<div class=s>{px} · 목표 ${p['target']:.2f} · 손절 ${p['stop']:.2f}</div>"
-                         + pick_detail(p, lambda v: f"${v:,.2f}", discover.MIN_CONF) +
-                         f"<div class=th2>{e(p.get('thesis', ''))}</div></div><div class=r>{bd}</div></div>")
-        when = datetime.fromisoformat(last["ts"]).astimezone(KST)
-        tag = " · 속보" if str(last.get("note", "")).startswith("[속보]") else ""
-        empty = (f"<div class=it><span class=s>후보 없음 · AI 메모: {e(str(last.get('note') or '없음')[:200])}"
-                 f" · 검색 {(last.get('usage') or {}).get('search', '?')}번</span></div>")
-        pk.append(f"<h2>최근 추천 · {when:%m/%d %H:%M}{tag}</h2><section class='card lst'>{''.join(items) or empty}</section>")
-
-    # 추천 성적
-    tr = discover.load_track(folder)
-    if tr and tr["summary"].get("n"):
-        sm = tr["summary"]
-        cell = lambda t: "–" if not t or t[0] is None else f"{t[0]:.0f}%"
-        pk.append(f"<h2>추천 성적 · {sm['n']}개</h2><section class=card><div class=score>"
-                   f"<div><div class=k>1일 QQQ↑</div><div class=v>{cell(sm.get('beat1'))}</div></div>"
-                   f"<div><div class=k>5일 QQQ↑</div><div class=v>{cell(sm.get('beat5'))}</div></div>"
-                   f"<div><div class=k>20일 QQQ↑</div><div class=v>{cell(sm.get('beat20'))}</div></div>"
-                   f"<div><div class=k>목표 먼저</div><div class=v>{cell(sm.get('target_first'))}</div></div></div></section>")
-        rows = "".join(f"<div class=it><div class=l><b>{e(x['symbol'])}</b> <span class=s>{e(x['ts'][5:10].replace('-', '/'))} · ${x['ref']:.2f}</span></div>"
-                       f"<div class=r><span class='bd {'win' if x.get('first') == '목표 먼저' else 'loss' if x.get('first') == '손절 먼저' else ''}'>"
-                       f"{'목표 ✓' if x.get('first') == '목표 먼저' else '손절' if x.get('first') == '손절 먼저' else '진행'}</span> "
-                       f"<b class={cls(x.get('now'))}>{x.get('now', 0):+.1f}%</b></div></div>" for x in tr["picks"][:30])
-        pk.append(f"<details class=more><summary>추천별 결과 ▾</summary><section class='card lst'>{rows}</section></details>")
-
-    # 장기 후보
-    try:
-        with open(os.path.join(folder, "long_track.json"), encoding="utf-8") as f:
-            lt = json.load(f)
-    except (FileNotFoundError, ValueError):
-        lt = None
-    if lt and lt["picks"]:
-        rows = "".join(f"<div class=it><div class=l><b>{e(x['symbol'])}</b> <span class=s>{e(x.get('theme') or '')}</span>"
-                       f"<div class=th2>{e(x.get('thesis') or '')}</div></div>"
-                       f"<div class=r><b class={cls(x.get('now'))}>{x['now']:+.1f}%</b></div></div>" if "now" in x else
-                       f"<div class=it><div class=l><b>{e(x['symbol'])}</b> <span class=s>{e(x.get('theme') or '')}</span>"
-                       f"<div class=th2>{e(x.get('thesis') or '')}</div></div><div class=r><span class=bd>새로</span></div></div>"
-                       for x in lt["picks"][:15])
-        pk.append(f"<details class=more><summary>장기 후보 (1~5년) ▾</summary><section class='card lst'>{rows}</section></details>")
-
+    # AI 추천 탭 (12/9 사용자: 의미 없는 건 빼고, 판단·근거·% 를 맥락 있게) — 추천 성적·장기 후보는 뺌
+    if view == "picks":
+        from . import discover_kr
+        try:
+            pk.append(decision_section("미국", folder, os.path.join(lc.data_dir, "discover_live"), lb is not None,
+                                       lambda v: f"${v:,.2f}", discover.next_run_kst(now.astimezone(ET)), now, ET, discover.MIN_CONF))
+        except Exception as ex:
+            log.warning("미국 판단 화면 오류: %s", ex)
+        try:
+            pk.append(decision_section("국내", os.path.join(cfg.data_dir, "discover_kr"), os.path.join(lc.data_dir, "discover_kr_live"),
+                                       discover_kr.enabled(lc), lambda v: f"{v:,.0f}원", discover_kr.next_run(now), now, KST,
+                                       discover.MIN_CONF))
+        except Exception as ex:
+            log.warning("국내 판단 화면 오류: %s", ex)
     usd, n = discover.month_cost(folder, cfg.model)
     u2, n2 = discover.month_cost(os.path.join(cfg.data_dir, "discover_kr"), cfg.model)   # 국내 추천도 합산
     usd, n = usd + u2, n + n2
@@ -980,14 +883,14 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
     except Exception as ex:                           # 국내 쪽 오류가 있어도 화면 전체는 보이게
         log.warning("국내 화면 오류: %s", ex)
         krh = ""
-    if view != "log":
-        (out if view == "me" else pk).insert(1 if view == "me" else 0, krh)
+    if view == "me":
+        out.insert(1, krh)
     nav = "".join(f"<a{' class=on' if v == view else ''} href='/?k={e(token)}&view={v}'>{t}</a>"
                   for v, t in (("me", "내 현황"), ("picks", "AI 추천"), ("log", "기록")))
     nxt = discover.next_run_kst(now.astimezone(ET))
     return ("<!doctype html><html lang=ko><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
             "<meta http-equiv=refresh content=120><meta name=referrer content=no-referrer><title>AI 투자</title>"
-            f"<style>{CSS}{AI_CSS}</style><main><header><h1>AI 투자</h1><span class=pill>{now:%m/%d %H:%M}"
+            f"<style>{CSS}{AI_CSS}{DEC_CSS}</style><main><header><h1>AI 투자</h1><span class=pill>{now:%m/%d %H:%M}"
             + (f" · 다음 추천 {nxt:%H:%M}" if nxt else "") + "</span></header>"
             + f"<nav>{nav}</nav>" + "".join(out if view == "me" else pk) + "</main>"
             + (REFRESH_JS if refresh and view == "me" else ""))
@@ -1253,6 +1156,165 @@ def pick_detail(p: dict, fmt, min_conf: float) -> str:
         out.append(f"목표 +{up:.1f}% · 손절 −{dn:.1f}% · 손익비 1:{up / dn:.1f} · "
                    f"<span style='color:var({'--up' if ev > 0 else '--dn'})'>기대값 {ev:+.1f}%</span>")
     return "<div class=s>" + "<br>".join(out) + "</div>"
+
+
+# ── AI 추천 탭: 'AI가 뭘 판단했고 왜, 몇 %인지' 를 시장별로 한눈에 (12/9 사용자 요청으로 다시 짬) ──
+DEC_CSS = """
+.dsum{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;text-align:center;padding:14px 10px}
+.dsum .k{font-size:12px;color:var(--mut)}.dsum .v{font-size:24px;font-weight:800;font-variant-numeric:tabular-nums}
+.dsub{font-size:12.5px;color:var(--mut);margin:-2px 4px 4px;line-height:1.6}
+h3.dh{font-size:13.5px;color:var(--mut);margin:18px 4px 8px;font-weight:700}
+.pc{padding:14px 16px}.pc+.pc{margin-top:8px}
+.pc .top{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
+.pc .nm{font-size:16.5px;font-weight:800}.pc .tm{font-size:12.5px;color:var(--mut)}
+.pc .cf{display:flex;align-items:center;gap:10px;margin-top:10px}.pc .cf b{font-size:22px;font-variant-numeric:tabular-nums;min-width:56px}
+.mt{position:relative;flex:1;height:8px;border-radius:4px;background:var(--track)}.mt i{position:absolute;left:0;top:0;bottom:0;border-radius:4px}
+.mt u{position:absolute;top:-4px;width:2px;height:16px;margin-left:-1px;background:var(--fg);text-decoration:none;opacity:.55}
+.pc .cl{font-size:11.5px;color:var(--mut);margin-top:2px}
+.pc .nums{display:flex;flex-wrap:wrap;gap:6px 14px;margin-top:10px;font-size:13px;font-variant-numeric:tabular-nums}.pc .nums span{color:var(--mut)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}.chips span{font-size:12px;padding:3px 8px;border-radius:8px;background:var(--track);font-variant-numeric:tabular-nums}
+.pc .why{font-size:13.5px;line-height:1.55;margin-top:10px}
+"""
+
+
+def _jl(path: str) -> list[dict]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return [json.loads(x) for x in f if x.strip()]
+    except (FileNotFoundError, ValueError):
+        return []
+
+
+def _meter(c: float, base: float) -> str:
+    col = "var(--up)" if c >= base else "var(--mut)"
+    return (f"<div class=mt><i style='width:{min(max(c, 0), 1) * 100:.0f}%;background:{col}'></i>"
+            f"<u style='left:{base * 100:.0f}%'></u></div>")
+
+
+def _pick_status(p: dict, tr: list[dict], since: str, live_on: bool, min_conf: float, held: set, waiting: set) -> tuple[str, str]:
+    """(배지 class, 글) — 이 추천이 실계좌에서 어떻게 됐는지."""
+    sym = p["symbol"]
+    mine = [t for t in tr if t.get("symbol") == sym and t["ts"] >= since]
+    if any(t["kind"] == "buy" for t in mine) or sym in held:
+        return "buy", "매수함"
+    bad = next((t for t in mine[::-1] if t["kind"] in ("block", "fail", "skip", "give_up", "expire")), None)
+    if bad:
+        return "loss", "못 삼 · " + str(bad.get("why") or {"give_up": "3번 실패", "expire": "기한 지남"}.get(bad["kind"], ""))[:40]
+    if sym in waiting or any(t["kind"] == "queue" for t in mine):
+        return "wait", "개장하면 삼" if not any(t["kind"] == "buy" for t in mine) else "주문 중"
+    why = live_skip(p, min_conf)
+    if why:
+        return "", why
+    return "", "실매매 꺼짐" if not live_on else "한 번에 3개까지라 순서 밀림"
+
+
+def decision_section(mk: str, folder: str, live_dir: str, live_on: bool, money, nxt, now: datetime, tz, min_conf: float) -> str:
+    from . import discover
+    e = html.escape
+    tr = _jl(os.path.join(live_dir, "trades.jsonl"))
+    try:
+        with open(os.path.join(live_dir, "state.json"), encoding="utf-8") as f:
+            lst = json.load(f)
+    except (FileNotFoundError, ValueError):
+        lst = {"positions": {}, "orders": []}
+    held = set(lst.get("positions") or {}); waiting = {o["symbol"] for o in lst.get("orders") or []}
+    day0 = (now - timedelta(hours=24)).isoformat()
+    runs = [r for r in _jl(os.path.join(folder, "picks.jsonl")) if not str(r.get("note", "")).startswith("[속보]")]
+    last = runs[-1] if runs else None
+    news = _jl(os.path.join(folder, "news.jsonl"))
+    evs = [x for x in news if x.get("kind") == "event" and x["ts"] >= day0]
+    near = sorted((x for x in news[-3000:] if x.get("kind") == "alert" and x["ts"] >= day0 and x.get("headline") and not x.get("is_event")),
+                  key=lambda x: -(x.get("confidence") or 0))[:3]
+    holdd = [t for t in tr if t["ts"] >= day0 and t.get("kind") in ("pre_review", "review", "news_sell")]
+    nst = discover.news_state(folder)
+    ds = nst.get("today") or {}
+
+    # 이번 장전 판단: 살 것 / 안 살 것
+    buy, skip = [], []
+    if last and not last.get("error"):
+        for p in sorted(last.get("picks") or [], key=lambda x: -(x.get("confidence") or 0)):
+            cls_, txt = _pick_status(p, tr, last["ts"], live_on, min_conf, held, waiting)
+            (buy if cls_ in ("buy", "wait", "loss") else skip).append((p, cls_, txt))
+    sells = {}
+    for t in holdd:
+        sells[t["symbol"]] = t
+    n_sell = sum(1 for t in sells.values() if t.get("action", "sell_all") != "hold")
+    when = f"{datetime.fromisoformat(last['ts']).astimezone(KST):%m/%d %H:%M} 장전 판단" if last else "장전 판단 아직 없음"
+    h = [f"<h2>{mk} · {when}</h2>"]
+    h.append(f"<section class='card dsum'><div><div class=k>사기로 함</div><div class=v>{len(buy)}</div></div>"
+             f"<div><div class=k>안 삼</div><div class=v>{len(skip)}</div></div>"
+             f"<div><div class=k>보유 중 팔기로 함</div><div class=v>{n_sell}</div></div></section>")
+    h.append(f"<p class=dsub>기준: 확신(목표가에 손절가보다 먼저 닿을 확률) <b>{min_conf:.0%}</b> 이상이면 높은 순으로 3개까지 삼"
+             + (f" · 다음 판단 {nxt:%m/%d %H:%M}" if nxt else "")
+             + (f"<br>속보 감시: 오늘 제목 {ds.get('heads', 0)}개 읽음 → AI 판단 {ds.get('judged', 0)}번 → 사건 {len(evs)}건" if ds else "")
+             + "</p>")
+    if last and last.get("error"):
+        h.append(f"<section class='card note'>장전 판단 실패: {e(last['error'][:160])}</section>")
+    elif last and not last.get("picks"):
+        h.append(f"<section class='card note'>AI가 후보를 못 냈습니다 · 메모: {e(str(last.get('note') or '없음')[:200])}</section>")
+
+    def card(p, cls_, txt):
+        c = float(p.get("confidence") or 0)
+        nm = (p.get("name") or p["symbol"]) if p["symbol"].isdigit() else p["symbol"]
+        base = p.get("last") or p.get("buy_below")
+        nums = []
+        if base:
+            nums.append(f"<span>지금</span> {money(base)}")
+        if base and p.get("target") and p.get("stop") and p["stop"] < base < p["target"]:
+            up, dn = (p["target"] / base - 1) * 100, (1 - p["stop"] / base) * 100
+            ev = c * up - (1 - c) * dn
+            nums += [f"<span>목표</span> <b class=up>+{up:.0f}%</b>", f"<span>손절</span> <b class=dn>−{dn:.0f}%</b>",
+                     f"<span>기대값</span> <b class={'up' if ev > 0 else 'dn'}>{ev:+.1f}%</b>"]
+        sc = p.get("scores") or {}
+        chips = ("<div class=chips>" + "".join(f"<span>{k_} {sc.get(f_, '–')}/10</span>" for k_, f_ in
+                                                (("재료", "catalyst"), ("신선도", "fresh"), ("근거", "evidence"), ("위험", "risk")))
+                 + "</div>") if sc else ""
+        return (f"<section class='card pc'><div class=top><div><div class=nm>{e(nm)}</div>"
+                f"<div class=tm>{e(' · '.join(x for x in (p['symbol'] if p['symbol'].isdigit() else (p.get('name') if p.get('name') != p['symbol'] else ''), p.get('theme', '')) if x))}</div></div>"
+                f"<span class='bd {cls_}'>{e(txt)}</span></div>"
+                f"<div class=cf><b>{c:.0%}</b>{_meter(c, min_conf)}</div><div class=cl>확신 · 세로선 = 매수 기준 {min_conf:.0%}</div>"
+                f"<div class=nums>{''.join(f'<div>{x}</div>' for x in nums)}</div>{chips}<div class=why>{e(p.get('thesis', ''))}</div></section>")
+
+    if buy:
+        h.append("<h3 class=dh>사기로 한 종목</h3>" + "".join(card(*x) for x in buy))
+    if skip:
+        rows = "".join(f"<div class=it><div class=l><b>{e((p.get('name') or p['symbol']) if p['symbol'].isdigit() else p['symbol'])}</b>"
+                       f" <span class=s>{(p.get('confidence') or 0):.0%}</span><div class=s>{e(txt)}</div>"
+                       f"<div class=th2>{e(p.get('thesis', '')[:140])}</div></div></div>" for p, _, txt in skip)
+        h.append(f"<details class=more><summary>안 산 후보 {len(skip)}개와 이유 ▾</summary><section class='card lst'>{rows}</section></details>")
+    if sells:
+        lab = {"hold": "계속 보유", "sell_half": "절반 매도", "sell_all": "전부 매도"}
+        src = {"pre_review": "장전 점검", "review": "목표 도달", "news_sell": "속보 악재"}
+        rows = "".join(f"<div class=it><div class=l><b>{e(s_)}</b> <span class=s>{src.get(t['kind'], '')} · "
+                       f"{datetime.fromisoformat(t['ts']).astimezone(KST):%H:%M}</span><div class=th2>{e(str(t.get('reason') or '')[:160])}</div></div>"
+                       f"<div class=r><span class='bd {'' if t.get('action') == 'hold' else 'loss'}'>{lab.get(t.get('action', 'sell_all'))}</span></div></div>"
+                       for s_, t in sells.items())
+        h.append(f"<h3 class=dh>보유 종목 판단</h3><section class='card lst'>{rows}</section>")
+    ev_rows = ""
+    for x in evs[::-1][:5]:
+        conf = x.get("conf") or {}
+        res = ", ".join(f"{k} {conf[k]:.0%}" if conf.get(k) is not None else k for k in x.get("bought") or [])
+        ev_rows += (f"<div class=it><div class=l><b>{e(x['headline'][:90])}</b><div class=s>{datetime.fromisoformat(x['ts']).astimezone(KST):%H:%M}"
+                    + (f" · 매수 {e(res)}" if res else "") + "</div>"
+                    + "".join(f"<div class=s>{e(k)}" + (f" {conf[k]:.0%}" if conf.get(k) is not None else "") + f" → 안 삼: {e(v)}</div>"
+                              for k, v in (x.get("skip") or {}).items()) + "</div>"
+                    + f"<div class=r><span class='bd {'buy' if x.get('bought') else ''}'>{'매수' if x.get('bought') else '안 삼'}</span></div></div>")
+    near_rows = "".join(f"<div class=it><div class=l><div class=s>{datetime.fromisoformat(x['ts']).astimezone(KST):%H:%M} · 사건 확신 "
+                        f"{(x.get('confidence') or 0):.0%} (기준 55%)</div>{e(x['headline'][:100])}</div></div>" for x in near)
+    if ev_rows or near_rows:
+        h.append("<h3 class=dh>속보 (최근 24시간)</h3><section class='card lst'>"
+                 + (ev_rows or "<div class=it><span class=s>살 만한 사건 없음 · 아래는 가장 가까웠던 뉴스</span></div>" + near_rows) + "</section>")
+    rec_ = (nst.get("recent") or [])[::-1]
+    srcs = nst.get("sources") or {}
+    if rec_ or srcs:
+        okn = sum(1 for v in srcs.values() if not v.get("err"))
+        h.append(f"<details class=more><summary>읽은 제목 {len(rec_)}개 · 뉴스 출처 {okn}/{len(srcs)} 정상 ▾</summary><section class='card lst'>"
+                 + "".join(f"<div class=it><div class=l><b>{e(n_)}</b></div><div class=r>"
+                           + (f"<span class='bd loss'>안 됨 · {e(v['err'])}</span>" if v.get("err") else
+                              f"<span class=s>{v.get('n', 0)}건 · 볼 것 {v.get('kept', 0)}건</span>") + "</div></div>" for n_, v in srcs.items())
+                 + "".join(f"<div class=it><div class=l><div class=s>{datetime.fromtimestamp(r_['ts'], KST):%m/%d %H:%M} · {e(r_.get('p', ''))}</div>"
+                           f"{e(r_['t'])}</div></div>" for r_ in rec_) + "</section></details>")
+    return "".join(h)
 
 
 def book_last(folder: str, n: int = 5) -> list[dict]:
