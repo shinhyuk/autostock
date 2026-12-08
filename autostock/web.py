@@ -909,8 +909,9 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
             else:
                 bd = "<span class=bd>안 삼</span>"
             px = f"${p['last']:.2f}" if p.get("last") else "–"
-            items.append(f"<div class=it><div class=l><b>{e(sym)}</b> <span class=s>{e(p.get('theme', ''))} · 확신 {p.get('confidence', 0):.0%}</span>"
+            items.append(f"<div class=it><div class=l><b>{e(sym)}</b> <span class=s>{e(p.get('theme', ''))}</span>"
                          f"<div class=s>{px} · 목표 ${p['target']:.2f} · 손절 ${p['stop']:.2f}</div>"
+                         + pick_detail(p, lambda v: f"${v:,.2f}", discover.MIN_CONF) +
                          f"<div class=th2>{e(p.get('thesis', ''))}</div></div><div class=r>{bd}</div></div>")
         when = datetime.fromisoformat(last["ts"]).astimezone(KST)
         tag = " · 속보" if str(last.get("note", "")).startswith("[속보]") else ""
@@ -1187,14 +1188,32 @@ def render_kr(cfg, lc, view: str) -> str:
         + (" · 실매매 켜짐" if on else " · 추천만") + "</p>" + (f"<section class=card>{log_}</section>" if log_ else "")
     items = []
     for p in sorted((last or {}).get("picks", []), key=lambda x: -x.get("confidence", 0)):
-        bd = "<span class=bd>제외</span>" if p.get("hard") or not p.get("ok") else "<span class='bd wait'>후보</span>"
+        bd = ("<span class=bd>제외</span>" if p.get("hard") or not p.get("ok") else
+              "<span class=bd>확신 낮음</span>" if p.get("confidence", 0) < discover.MIN_CONF else "<span class='bd wait'>매수 대상</span>")
         px = w(p["last"]) if p.get("last") else "–"
         items.append(f"<div class=it><div class=l><b>{e(p.get('name') or p['symbol'])}</b> <span class=s>{e(p['symbol'])} · "
-                     f"{e(p.get('theme', ''))} · 확신 {p.get('confidence', 0):.0%}</span>"
+                     f"{e(p.get('theme', ''))}</span>"
                      f"<div class=s>{px} · 목표 {w(p['target'])} · 손절 {w(p['stop'])}" + (f" · {e(p['why'])}" if p.get("why") else "") + "</div>"
+                     + pick_detail(p, w, discover.MIN_CONF) +
                      f"<div class=th2>{e(p.get('thesis', ''))}</div></div><div class=r>{bd}</div></div>")
     return (f"<h2>{head}</h2>{sub}<section class='card lst'>"
             + ("".join(items) or "<div class=it><span class=s>아직 없음</span></div>") + "</section>")
+
+
+def pick_detail(p: dict, fmt, min_conf: float) -> str:
+    """추천 한 줄 아래에 붙는 숫자: 확신(=목표 먼저 닿을 확률) vs 매수 기준, 근거 점수, 목표·손절 %, 손익비, 기대값."""
+    c = float(p.get("confidence") or 0)
+    base = p.get("last") or p.get("buy_below")
+    out = [f"<b>확신 {c:.0%}</b> (기준 {min_conf:.0%} {'이상 ✓' if c >= min_conf else '미달 ✗'})"]
+    sc = p.get("scores") or {}
+    if sc:
+        out.append(f"재료 {sc.get('catalyst', '–')} · 신선도 {sc.get('fresh', '–')} · 근거 {sc.get('evidence', '–')} · 위험 {sc.get('risk', '–')} (/10)")
+    if base and p.get("target") and p.get("stop") and p["stop"] < base < p["target"]:
+        up, dn = (p["target"] / base - 1) * 100, (1 - p["stop"] / base) * 100
+        ev = c * up - (1 - c) * dn
+        out.append(f"목표 +{up:.1f}% · 손절 −{dn:.1f}% · 손익비 1:{up / dn:.1f} · "
+                   f"<span style='color:var({'--up' if ev > 0 else '--dn'})'>기대값 {ev:+.1f}%</span>")
+    return "<div class=s>" + "<br>".join(out) + "</div>"
 
 
 def book_last(folder: str, n: int = 5) -> list[dict]:
