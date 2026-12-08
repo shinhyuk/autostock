@@ -1040,8 +1040,11 @@ def preopen_calls(book: "Book", model: str, now: datetime, quote_fn=None, money=
     tz = tz or market_hours.ET
     today = now.astimezone(tz).date().isoformat()
     out = {}
+    acct = book._account()                            # 12/9 점검: 실제 계좌에 없는 종목(직접 판 것 등)은 판단하지 않음
     for sym, pos in list(book.s["positions"].items()):
         if (pos.get("plan_today") or {}).get("day") == today:
+            continue
+        if acct and sym not in acct["hold"]:
             continue
         last = book.s.get("prices", {}).get(sym) or pos["entry"]
         try:
@@ -1205,7 +1208,7 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
             with LOCK:
                 book = Book(folder, cfg.usdkrw)
                 key = due(now, book.s.get("last_run", "")) if api else ""
-                lk = due_long(now, book.s.get("last_long", "")) if api else ""
+                lk = ""                                   # 12/9 점검: 장기(1~5년) 추천은 화면에서도 뺐고 매매에 안 쓰므로 Claude 호출 안 함
                 do_track = time.time() - book.s.get("tracked", 0) > 3600
                 if key:
                     book.s["last_run"] = key
@@ -1261,11 +1264,7 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                     log.info("장기 추천 %s: %d개, 비용 약 $%.3f", lk, len(rows), usage.get("usd", 0))
                 except Exception as e:
                     log.warning("장기 추천 실패: %s", e)
-            if do_track:                                      # 추천 성적표는 한 시간마다 다시 채점
-                try:
-                    track_long(folder)
-                except Exception as e:
-                    log.info("장기 추천 채점 실패: %s", e)
+            if do_track:                                      # 추천 성적표는 한 시간마다 다시 채점 (확신도가 맞는지 나중에 보려고 기록만)
                 try:
                     track(folder)
                 except Exception as e:
@@ -1283,12 +1282,7 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                         if got:
                             live.s["buy_now_done"] = tok; live.save()                        # 주문이 실제로 걸린 뒤에만 완료 처리
                             log.info("AI 발굴: 요청한 즉시 매수 %s", got[0])
-                    today = now.date().isoformat()
-                    if live and not live.s["positions"] and not live.s["orders"] and live.s.get("seeded") != today:
-                        got = seed_from_recent(folder, live, now)   # 아무것도 없으면 최근 추천 중 좋은 것을 지금 가격으로 (하루 한 번)
-                        live.s["seeded"] = today; live.save()
-                        if got:
-                            log.info("AI 발굴 실매수: 최근 추천에서 바로 주문 %s", ", ".join(got))
+                    # 12/9 점검: '보유가 비면 지난 추천을 지금 가격으로 자동 매수' 는 뺌 — 사는 결정은 장전 판단·속보로만 (사용자 12/7 지시)
                     Book(folder, cfg.usdkrw).step(now)            # 가상 장부는 정규장에서만
                     if live:                                      # 실계좌: 정규장에서만 사고팖 (시간외 주문은 체결 확인이 안 돼 중복 매수가 났음)
                         live.step(now)
@@ -1781,7 +1775,7 @@ def news_step(cfg, folder: str, books, now: datetime, fetch=None, screen=None, q
             if live:
                 sold = mark_news_sells(live, [x.upper().strip() for x in alert.sells], f"{alert.headline[:80]} · {alert.why}"[:160], now)
                 if sold and tradable(now) == "regular":
-                    live.step(now, lambda sym, rng="5d", interval="5m": quote_fn(sym, rng, interval, prepost=True))
+                    live.step(now, quote_fn)          # 정규장 시세로 (시간외 봉이 섞이면 새벽 급락에 손절이 잘못 걸림)
         if sold:
             _log(folder, "news.jsonl", {"ts": now.isoformat(), "kind": "sell_event", "headline": alert.headline, "sold": sold})
     if not alert.is_event or alert.confidence < 0.55 or not alert.picks or st["event_n"] >= EVENT_MAX_PER_DAY:
@@ -1798,7 +1792,7 @@ def news_step(cfg, folder: str, books, now: datetime, fetch=None, screen=None, q
             guarded = chase_guard(rows, quote_fn)
             bought = buy_now(guarded, live, now, n=3, min_conf=FAST_MIN_CONF)
             if bought and tradable(now) == "regular":       # 실계좌 주문은 정규장에서 바로 (시간외 속보는 대기 주문 → 개장 때 판단)
-                live.step(now, lambda sym, rng="5d", interval="5m": quote_fn(sym, rng, interval, prepost=True))
+                live.step(now, quote_fn)                    # 정규장 시세로 (시간외 봉이 섞이면 손절 판단이 틀어짐)
     _log(folder, "news.jsonl", {"ts": now.isoformat(), "kind": "event", "headline": alert.headline, "picks": [r["symbol"] for r in rows],
                                 "bought": bought, "news_ts": first, "sec": round(time.time() - t0, 1),
                                 "reasons": {p.symbol: p.thesis for p in picks.picks},

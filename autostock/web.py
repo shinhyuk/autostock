@@ -871,7 +871,7 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
             log.warning("기록 화면 오류: %s", ex)
             pk = [f"<p>기록을 읽지 못했어요: {e(str(ex))}</p>"]
     try:
-        krh = render_kr(cfg, lc, view)
+        krh = render_kr(cfg, lc, view) if view == "me" else ""
     except Exception as ex:                           # 국내 쪽 오류가 있어도 화면 전체는 보이게
         log.warning("국내 화면 오류: %s", ex)
         krh = ""
@@ -1095,30 +1095,7 @@ def render_kr(cfg, lc, view: str) -> str:
                             f"<div class='s {cls(t['pnl_pct'])}'>{t['pnl_pct']:+.1f}%</div></div></div>" for t in sells[::-1][:10])
             out.append(f"<h2>국내 지난 매매</h2><section class='card tl'>{items}</section>")
         return "".join(out)
-    runs = discover_kr.recent(cfg, 6)
-    last = next((r for r in runs[::-1] if not r.get("error") and r.get("picks")), None)
-    today = datetime.now(KST).date()
-    log_ = "".join(f"<div class=s>{datetime.fromisoformat(r['ts']).astimezone(KST):%H:%M} · "
-                   + (f"<span class='bd loss'>실패</span> {e(r['error'][:140])}" if r.get("error") else
-                      f"후보 {len(r.get('picks') or [])}개 · 통과 {sum(1 for p in r.get('picks') or [] if p.get('ok'))}개"
-                      + (f" · {e(str(r.get('note') or '')[:140])}" if r.get("note") else ""))
-                   + "</div>" for r in runs if datetime.fromisoformat(r["ts"]).astimezone(KST).date() == today)
-    nxt = discover_kr.next_run(datetime.now(KST))
-    head = "국내 추천" + (f" · {datetime.fromisoformat(last['ts']).astimezone(KST):%m/%d %H:%M}" if last else "")
-    sub = f"<p class=s>개장 1시간 전 08:00 하루 한 번 추천, 나머지는 속보 감시" + (f" · 다음 {nxt:%m/%d %H:%M}" if nxt else "") \
-        + (" · 실매매 켜짐" if on else " · 추천만") + "</p>" + (f"<section class=card>{log_}</section>" if log_ else "")
-    items = []
-    for p in sorted((last or {}).get("picks", []), key=lambda x: -x.get("confidence", 0)):
-        bd = ("<span class=bd>제외</span>" if p.get("hard") or not p.get("ok") else
-              "<span class=bd>확신 낮음</span>" if p.get("confidence", 0) < discover.MIN_CONF else "<span class='bd wait'>매수 대상</span>")
-        px = w(p["last"]) if p.get("last") else "–"
-        items.append(f"<div class=it><div class=l><b>{e(p.get('name') or p['symbol'])}</b> <span class=s>{e(p['symbol'])} · "
-                     f"{e(p.get('theme', ''))}</span>"
-                     f"<div class=s>{px} · 목표 {w(p['target'])} · 손절 {w(p['stop'])}" + (f" · {e(p['why'])}" if p.get("why") else "") + "</div>"
-                     + pick_detail(p, w, discover.MIN_CONF) +
-                     f"<div class=th2>{e(p.get('thesis', ''))}</div></div><div class=r>{bd}</div></div>")
-    return (f"<h2>{head}</h2>{sub}<section class='card lst'>"
-            + ("".join(items) or "<div class=it><span class=s>아직 없음</span></div>") + "</section>")
+    return ""                                         # 국내 추천은 AI 추천 탭(decision_section)에서 보여줌
 
 
 def live_skip(p: dict, min_conf: float) -> str:
@@ -1243,15 +1220,20 @@ def decision_section(mk: str, folder: str, live_dir: str, live_on: bool, money, 
         for p in sorted(last.get("picks") or [], key=lambda x: -(x.get("confidence") or 0)):
             cls_, txt = _pick_status(p, tr, last["ts"], live_on, min_conf, held, waiting)
             (buy if cls_ in ("buy", "wait", "loss") else skip).append((p, cls_, txt))
+    # 지금 실제 보유: AI 장부 종목 중 증권사 잔고(최근 조회)에도 있는 것 (직접 판 종목·장부에만 남은 종목은 뺌)
+    snap = {x["symbol"] for x in (lst.get("acct_snap") or {}).get("holdings") or [] if x.get("qty", 0) > 0}
+    cur_pos = {s_: p_ for s_, p_ in (lst.get("positions") or {}).items() if not snap or s_ in snap}
     sells = {}
     for t in holdd:
-        sells[t["symbol"]] = t
-    n_sell = sum(1 for t in sells.values() if t.get("action", "sell_all") != "hold")
+        if t["symbol"] in cur_pos:
+            sells[t["symbol"]] = t
+    sold_today = {t["symbol"]: t for t in tr if t.get("kind") == "sell" and t["ts"] >= day0 and t["symbol"] not in cur_pos}
+    n_sell = sum(1 for t in sells.values() if t.get("action", "sell_all") != "hold") + len(sold_today)
     when = f"{datetime.fromisoformat(last['ts']).astimezone(KST):%m/%d %H:%M} 장전 판단" if last else "장전 판단 아직 없음"
     h = [f"<h2>{mk} · {when}</h2>"]
     h.append(f"<section class='card dsum'><div><div class=k>사기로 함</div><div class=v>{len(buy)}</div></div>"
              f"<div><div class=k>안 삼</div><div class=v>{len(skip)}</div></div>"
-             f"<div><div class=k>보유 중 팔기로 함</div><div class=v>{n_sell}</div></div></section>")
+             f"<div><div class=k>팔기로 함·판 것</div><div class=v>{n_sell}</div></div></section>")
     h.append(f"<p class=dsub>기준: 확신(목표가에 손절가보다 먼저 닿을 확률) <b>{min_conf:.0%}</b> 이상이면 높은 순으로 3개까지 삼"
              + (f" · 다음 판단 {nxt:%m/%d %H:%M}" if nxt else "")
              + (f"<br>속보 감시: 오늘 제목 {ds.get('heads', 0)}개 읽음 → AI 판단 {ds.get('judged', 0)}번 → 사건 {len(evs)}건" if ds else "")
@@ -1290,13 +1272,25 @@ def decision_section(mk: str, folder: str, live_dir: str, live_on: bool, money, 
                        f" <span class=s>{(p.get('confidence') or 0):.0%}</span><div class=s>{e(txt)}</div>"
                        f"<div class=th2>{e(p.get('thesis', '')[:140])}</div></div></div>" for p, _, txt in skip)
         h.append(f"<details class=more><summary>안 산 후보 {len(skip)}개와 이유 ▾</summary><section class='card lst'>{rows}</section></details>")
-    if sells:
-        lab = {"hold": "계속 보유", "sell_half": "절반 매도", "sell_all": "전부 매도"}
-        src = {"pre_review": "장전 점검", "review": "목표 도달", "news_sell": "속보 악재"}
-        rows = "".join(f"<div class=it><div class=l><b>{e(s_)}</b> <span class=s>{src.get(t['kind'], '')} · "
-                       f"{datetime.fromisoformat(t['ts']).astimezone(KST):%H:%M}</span><div class=th2>{e(str(t.get('reason') or '')[:160])}</div></div>"
-                       f"<div class=r><span class='bd {'' if t.get('action') == 'hold' else 'loss'}'>{lab.get(t.get('action', 'sell_all'))}</span></div></div>"
-                       for s_, t in sells.items())
+    # 보유 종목 판단: 지금 실제로 갖고 있는 AI 종목만 (증권사 잔고와 대조). 오늘 판단이 없으면 지키는 손절·목표를 보여줌.
+    lab = {"hold": "계속 보유", "sell_half": "절반 매도", "sell_all": "전부 매도"}
+    src = {"pre_review": "장전 점검", "review": "목표 도달", "news_sell": "속보 악재"}
+    rows = ""
+    for s_, pos in cur_pos.items():
+        t = sells.get(s_)
+        nm = e(s_)
+        if t:
+            rows += (f"<div class=it><div class=l><b>{nm}</b> <span class=s>{src.get(t['kind'], '')} · "
+                     f"{datetime.fromisoformat(t['ts']).astimezone(KST):%H:%M}</span><div class=th2>{e(str(t.get('reason') or '')[:160])}</div></div>"
+                     f"<div class=r><span class='bd {'' if t.get('action') == 'hold' else 'loss'}'>{lab.get(t.get('action', 'sell_all'))}</span></div></div>")
+        else:
+            rows += (f"<div class=it><div class=l><b>{nm}</b> <span class=s>오늘 따로 판단 없음</span>"
+                     f"<div class=th2>손절 {money(pos['stop'])} · 목표 {money(pos['target'])} 에서 자동으로 지킴</div></div>"
+                     f"<div class=r><span class=bd>보유</span></div></div>")
+    for s_, t in sold_today.items():
+        rows += (f"<div class=it><div class=l><b>{e(s_)}</b> <span class=s>{datetime.fromisoformat(t['ts']).astimezone(KST):%H:%M}</span>"
+                 f"<div class=th2>{e(str(t.get('why') or '')[:120])}</div></div><div class=r><span class='bd loss'>팖</span></div></div>")
+    if rows:
         h.append(f"<h3 class=dh>보유 종목 판단</h3><section class='card lst'>{rows}</section>")
     ev_rows = ""
     for x in evs[::-1][:5]:
@@ -1717,9 +1711,14 @@ def main() -> int:
     global STORE
     import threading
     STORE = webdata.BarStore(os.path.join(config.load().data_dir, "bars_cache.json"))
-    threading.Thread(target=webdata.collector, args=(STORE, threading.Event()), daemon=True).start()
+    base = config.load()
+    # 12/9 점검: SOXL/SOXS 엔진이 모든 모드에서 꺼져 있으면, 그 시절 화면(차트·호가·시간외 박스·신호 기록)용 수집 스레드는 안 돌린다.
+    # (5초마다 증권사 호가 조회 등 — 쓰지 않는 데이터에 API·CPU 를 쓰고, 실매매 조회와 증권사 연결을 나눠 씀)
+    soxl = any(not config.load(m).engine_off for m in base.modes)
+    if soxl:
+        threading.Thread(target=webdata.collector, args=(STORE, threading.Event()), daemon=True).start()
+        threading.Thread(target=webdata.book_recorder, args=(threading.Event(),), daemon=True).start()
     threading.Thread(target=webdata.account_refresher, args=(threading.Event(),), daemon=True).start()
-    threading.Thread(target=webdata.book_recorder, args=(threading.Event(),), daemon=True).start()
     from . import discover
     threading.Thread(target=discover.loop, args=(lambda: config.load("paper"), threading.Event(), 60, lambda: config.load("live")),
                      daemon=True).start()
@@ -1730,17 +1729,18 @@ def main() -> int:
                      daemon=True).start()
     threading.Thread(target=discover_kr.news_loop, args=(lambda: config.load("paper"), threading.Event(), lambda: config.load("live")),
                      daemon=True).start()
-    from . import signals as sigbook
-    threading.Thread(target=sigbook.labeler, args=(STORE, lambda: config.load().modes, config.load, threading.Event()),
-                     daemon=True).start()
     board.REC = board.Recorder(config.load("paper").data_dir)
-    threading.Thread(target=board.REC.loop, args=(threading.Event(), lambda s_: webdata.board_recent(config.load("paper"), STORE, s_)),
-                     daemon=True).start()
-    threading.Thread(target=board.warmer, args=(threading.Event(), lambda s_: webdata.board_recent(config.load("paper"), STORE, s_)),
-                     daemon=True).start()
-    pc = config.load("paper")
-    threading.Thread(target=extbox.history_refresher, args=(pc.bull, webdata.ext_hist_path(pc), threading.Event()),
-                     daemon=True).start()
+    if soxl:
+        from . import signals as sigbook
+        threading.Thread(target=sigbook.labeler, args=(STORE, lambda: config.load().modes, config.load, threading.Event()),
+                         daemon=True).start()
+        threading.Thread(target=board.REC.loop, args=(threading.Event(), lambda s_: webdata.board_recent(config.load("paper"), STORE, s_)),
+                         daemon=True).start()
+        threading.Thread(target=board.warmer, args=(threading.Event(), lambda s_: webdata.board_recent(config.load("paper"), STORE, s_)),
+                         daemon=True).start()
+        pc = config.load("paper")
+        threading.Thread(target=extbox.history_refresher, args=(pc.bull, webdata.ext_hist_path(pc), threading.Event()),
+                         daemon=True).start()
     print(f"결과 페이지: 포트 {port}")
     ThreadingHTTPServer(("0.0.0.0", port), make_handler(token)).serve_forever()
     return 0

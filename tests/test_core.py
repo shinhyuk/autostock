@@ -2746,3 +2746,20 @@ def test_kr_movers_and_label():
     st = {}
     h = dc.mover_heads(st, "d", lambda: m, lambda q: [{"ts": 1, "publisher": "p", "title": "기사", "tickers": [q[0]]}], src="증권사 급등락주")
     assert h[0]["title"] == "[가나다 123456 오늘 +18%] 기사" and "증권사 급등락주" in st["sources"]
+
+
+def test_decision_section_only_real_holdings(tmp_path):
+    from autostock import web
+    from autostock.market_hours import ET as ET_
+    now = datetime(2026, 12, 9, 9, 0, tzinfo=ET_)
+    fd, ld = tmp_path / "d", tmp_path / "l"
+    fd.mkdir(); ld.mkdir()
+    pos = lambda: {"qty": 1, "entry": 10, "stop": 9, "target": 12}
+    (ld / "state.json").write_text(json.dumps({"positions": {"AAA": pos(), "GONE": pos()}, "orders": [],
+                                               "acct_snap": {"holdings": [{"symbol": "AAA", "qty": 1}]}}))
+    ts = (now - timedelta(hours=1)).isoformat()
+    (ld / "trades.jsonl").write_text("\n".join(json.dumps(x) for x in (
+        {"ts": ts, "kind": "pre_review", "symbol": "GONE", "action": "hold", "reason": "x"},
+        {"ts": ts, "kind": "sell", "symbol": "RKLB", "why": "계좌에 없음"})) + "\n")
+    h = web.decision_section("미국", str(fd), str(ld), True, lambda v: f"${v}", None, now, ET_, .5)
+    assert "AAA" in h and "오늘 따로 판단 없음" in h and "GONE" not in h and "RKLB" in h and "팖" in h
