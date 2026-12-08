@@ -1599,8 +1599,12 @@ def skip_reasons(rows: list[dict], guarded: list[dict], live, bought: list[str],
         c = r.get("confidence") or 0
         if live is None:
             out[sym] = "실매매 꺼짐"
-        elif sym in live.s["positions"] or any(o["symbol"] == sym for o in live.s["orders"]):
-            out[sym] = "이미 보유·주문 중"
+        elif sym in {h["symbol"] for h in (live.s.get("acct_snap") or {}).get("holdings") or [] if h.get("qty", 0) > 0}:
+            out[sym] = "증권사 잔고에 이미 있음"
+        elif sym in live.s["positions"]:
+            out[sym] = "AI가 이미 사 둔 종목"
+        elif any(o["symbol"] == sym for o in live.s["orders"]):
+            out[sym] = "이미 매수 주문 대기 중"
         elif x.get("hard"):
             out[sym] = str(x.get("why") or x["hard"])[:40]
         elif not x.get("last"):

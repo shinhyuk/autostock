@@ -2707,7 +2707,7 @@ def test_skip_reasons():
     rows = [{"symbol": s_, "confidence": c, "last": 10, "hard": ""} for s_, c in (("A", .7), ("HELD", .9), ("LOW", .5), ("UP", .8))]
     g = [r if r["symbol"] != "UP" else {**r, "hard": "chased", "why": "전일보다 이미 20% 올라 안 삼"} for r in rows]
     sk = dc.skip_reasons(rows, g, live, ["A"], .6)
-    assert "A" not in sk and sk["HELD"] == "이미 보유·주문 중" and "기준 60%" in sk["LOW"] and "20%" in sk["UP"]
+    assert "A" not in sk and sk["HELD"] == "AI가 이미 사 둔 종목" and "기준 60%" in sk["LOW"] and "20%" in sk["UP"]
 
 
 def test_inverse_hold_days_and_prompt():

@@ -1210,6 +1210,8 @@ def render_kr(cfg, lc, view: str) -> str:
 
 def live_skip(p: dict, min_conf: float) -> str:
     """이 추천을 실계좌에서 안 사는 이유 ('' = 매수 대상). 가격 순서가 틀린 건 지금가 기준으로 다시 잡고 사므로 이유가 아님."""
+    if not p.get("last") and "보유·대기" in str(p.get("why") or ""):
+        return "예전 기록: 실제 계좌가 아니라 가상 장부 기준으로 잘못 막힘 (12/8 고침)"
     if p.get("hard") or not p.get("last"):
         return str(p.get("why") or "시세 없음")[:30]
     if (p.get("confidence") or 0) < min_conf:
