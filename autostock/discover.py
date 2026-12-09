@@ -497,8 +497,10 @@ class Book:
                                               "entry": pos["entry"], "entry_ts": pos["ts"]})
                     del self.s["positions"][sym]
 
-    def step(self, now: datetime, quote_fn=chart) -> None:
-        """대기 주문 체결·만료, 보유 종목 손절·목표·기간 만료. 최근 5분봉 고가·저가로 판단."""
+    def step(self, now: datetime, quote_fn=chart, ext: bool = False) -> None:
+        """대기 주문 체결·만료, 보유 종목 손절·목표·기간 만료. 최근 5분봉 고가·저가로 판단.
+        ext=True (프리·애프터장, 12/9 사용자 '뭐든 다 바로 사'): 사기와 장전 점검·속보 악재 매도만 한다.
+        손절·추적·목표·기간 매도는 거래가 얇은 시간외 가격에 잘못 걸리지 않게 정규장에서만."""
         acct = None
         if self.trader and self.account_fn and (self.s["positions"] or self.s["orders"] or self.adopt
                                                 or any(x.get("res") == "uncertain" for x in self.s.get("sent", []))):
@@ -526,15 +528,17 @@ class Book:
             if pos:
                 why, px = None, None
                 trail = pos.get("plan") == "trail"
-                if lo <= pos["stop"]:
+                if ext:
+                    pass                                      # 시간외: 손절·목표·기간은 정규장 가격으로만 판단
+                elif lo <= pos["stop"]:
                     why, px = ("추적 매도" if trail and pos["stop"] > pos["entry"] else "손절"), min(pos["stop"], new[0][1])
                 elif not trail and hi >= pos["target"]: why, px = "목표 도달", pos["target"]
                 elif now >= datetime.fromisoformat(pos["until"]): why, px = "보유 기간 끝", last
-                if trail and not why:                         # 최고 종가에서 4×ATR 아래로 손절선을 끌어올림 (내리지는 않음)
+                if trail and not why and not ext:                         # 최고 종가에서 4×ATR 아래로 손절선을 끌어올림 (내리지는 않음)
                     pos["high"] = max(pos.get("high", pos["entry"]), max(b[4] for b in new))
                     pos["stop"] = round(max(pos["stop"], pos["high"] - RULE_K * pos["atr"]), 4)
                 selling = bool(self.trader and acct and any(o["symbol"] == sym and o["side"] == "sell" for o in acct["open"]))
-                if trail and not why and not selling and self.reviewer and pos.get("target") and hi >= pos["target"]:
+                if trail and not why and not ext and not selling and self.reviewer and pos.get("target") and hi >= pos["target"]:
                     why, px = self._review(sym, pos, last, now)    # 목표 도달 → AI 가 들고 갈지·절반·전부 매도 판단
                 pt = pos.get("plan_today") or {}
                 tz_ = market_hours.KST if self.market == "kr" else market_hours.ET
@@ -846,6 +850,20 @@ def next_run_kst(now_et: datetime) -> datetime | None:
             if t > now_et:
                 return t.astimezone(market_hours.KST)
     return None
+
+
+def ext_quote(quote_fn=chart):
+    """시간외 포함 시세 (프리·애프터장에 지금 가격으로 사려고)."""
+    return lambda sym, rng="5d", interval="5m", prepost=True: quote_fn(sym, rng, interval, prepost=True)
+
+
+def live_step(live: "Book", now: datetime, quote_fn=chart) -> None:
+    """실계좌 한 번 점검: 정규장은 전부, 프리·애프터장은 사기·장전 점검·속보 매도만 (시간외 가격으로)."""
+    sess = tradable(now)
+    if sess == "regular":
+        live.step(now, quote_fn)                      # 정규장 시세로 (시간외 봉이 섞이면 새벽 급락에 손절이 잘못 걸림)
+    elif sess in ("pre", "post"):
+        live.step(now, ext_quote(quote_fn), ext=True)
 
 
 def tradable(now_et: datetime) -> str:
@@ -1306,13 +1324,18 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                             log.info("AI 발굴: 요청한 즉시 매수 %s", got[0])
                     # 12/9 점검: '보유가 비면 지난 추천을 지금 가격으로 자동 매수' 는 뺌 — 사는 결정은 장전 판단·속보로만 (사용자 12/7 지시)
                     Book(folder, cfg.usdkrw).step(now)            # 가상 장부는 정규장에서만
-                    if live:                                      # 실계좌: 정규장에서만 사고팖 (시간외 주문은 체결 확인이 안 돼 중복 매수가 났음)
+                    if live:
                         live.step(now)
+            elif sess in ("pre", "post") and live_cfg_fn:         # 12/9 사용자: 프리·애프터도 바로 사기 (장전 판단 매수·속보 매도 포함)
+                with LOCK:                                        # 중복 매수 방지(보내기 전 기록·미확인 주문 재전송 금지·계좌 대조)는 그대로
+                    live = live_book(live_cfg_fn)
+                    if live:
+                        live_step(live, now)
             try:
                 lv = live_book(live_cfg_fn) if live_cfg_fn else None
                 nxt = next_run_kst(now)
-                where = {"regular": "정규장 · 1분마다 사고팔기 점검", "pre": "프리장 · 추천만 (매수는 정규장)",
-                         "post": "애프터장 · 추천만 (매수는 정규장)"}.get(sess, "장 쉬는 시간")
+                where = {"regular": "정규장 · 1분마다 사고팔기 점검", "pre": "프리장 · 바로 사고팔기 (손절은 정규장 가격으로)",
+                         "post": "애프터장 · 바로 사고팔기 (손절은 정규장 가격으로)"}.get(sess, "장 쉬는 시간")
                 beat(cfg.data_dir, "us", f"{where} · AI 보유 {len(lv.s['positions']) if lv else 0} · 주문 대기 "
                      f"{len(lv.s['orders']) if lv else 0}" + (f" · 다음 추천 {nxt:%m/%d %H:%M}" if nxt else ""))
             except Exception:
@@ -1796,8 +1819,8 @@ def news_step(cfg, folder: str, books, now: datetime, fetch=None, screen=None, q
             live = books()[1]
             if live:
                 sold = mark_news_sells(live, [x.upper().strip() for x in alert.sells], f"{alert.headline[:80]} · {alert.why}"[:160], now)
-                if sold and tradable(now) == "regular":
-                    live.step(now, quote_fn)          # 정규장 시세로 (시간외 봉이 섞이면 새벽 급락에 손절이 잘못 걸림)
+                if sold:
+                    live_step(live, now, quote_fn)    # 12/9: 프리·애프터장에도 바로 팖
         if sold:
             _log(folder, "news.jsonl", {"ts": now.isoformat(), "kind": "sell_event", "headline": alert.headline, "sold": sold})
     if not alert.is_event or alert.confidence < 0.55 or not alert.picks or st["event_n"] >= EVENT_MAX_PER_DAY:
@@ -1813,8 +1836,8 @@ def news_step(cfg, folder: str, books, now: datetime, fetch=None, screen=None, q
         if live:
             guarded = chase_guard(rows, quote_fn)
             bought = buy_now(guarded, live, now, n=3, min_conf=FAST_MIN_CONF)
-            if bought and tradable(now) == "regular":       # 실계좌 주문은 정규장에서 바로 (시간외 속보는 대기 주문 → 개장 때 판단)
-                live.step(now, quote_fn)                    # 정규장 시세로 (시간외 봉이 섞이면 손절 판단이 틀어짐)
+            if bought:                                      # 12/9 사용자: 프리·애프터 뭐든 바로 사 → 시간외에도 지금 가격으로 바로 주문
+                live_step(live, now, quote_fn)
     _log(folder, "news.jsonl", {"ts": now.isoformat(), "kind": "event", "headline": alert.headline, "picks": [r["symbol"] for r in rows],
                                 "bought": bought, "news_ts": first, "sec": round(time.time() - t0, 1),
                                 "reasons": {p.symbol: p.thesis for p in picks.picks},

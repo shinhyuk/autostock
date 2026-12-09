@@ -2797,3 +2797,40 @@ def test_decision_section_bought_after_run_and_review_fail(tmp_path):
     h = web.decision_section("미국", str(fd), str(ld), True, lambda v: f"${v}", nxt, now, ET_, .5)
     assert "장전 판단 뒤에 삼 · 다음 점검 12/09 22:30" in h and "장전 점검 실패" in h and "Timeout" in h
     assert "<div class=v>0</div></div></section>" in h            # 점검 실패는 '팔기로 함' 에 안 셈
+
+
+def test_extended_hours_buys_now_but_no_stop(tmp_path):
+    """12/9 사용자: 프리·애프터 뭐든 바로 사 → 시간외에도 사기·속보 매도는 바로, 손절은 정규장 가격으로만."""
+    from autostock import discover as dc
+    acct = {"holdings": [{"symbol": "OLD", "qty": 10, "avg": 10, "last": 8}], "open": []}
+    calls = []
+    def trader(side, sym, qty, ref):
+        calls.append((side, sym, qty, ref)); trader.sent = True
+        if side == "buy":
+            acct["holdings"].append({"symbol": sym, "qty": qty, "avg": ref, "last": ref})
+        return qty, ref
+    trader.account = lambda: acct
+    live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 5, trader, rules=True, atr_fn=lambda s_: 0.05)
+    now = datetime(2026, 12, 9, 7, 0, tzinfo=ET)                    # 프리장
+    assert dc.tradable(now) == "pre"
+    live.s["positions"]["OLD"] = {"qty": 10, "entry": 10, "stop": 9, "target": 14, "plan": "trail", "atr": 0.5, "high": 10,
+                                  "ts": (now - timedelta(days=2)).isoformat(), "until": (now + timedelta(days=30)).isoformat()}
+    live.s["orders"].append(_live_order("EROC", 7.0, now))
+    t = int(now.timestamp())
+    seen = []
+    def q(sym, rng="5d", interval="5m", prepost=False):
+        seen.append(prepost)
+        px = 8.0 if sym == "OLD" else 7.0                            # OLD 는 시간외에 손절선(9) 아래
+        return {"meta": {}, "bars": [(t, px, px, px, px, 1)]}
+    dc.live_step(live, now, q)
+    assert [c[:2] for c in calls] == [("buy", "EROC")] and "EROC" in live.s["positions"] and "OLD" in live.s["positions"]
+    assert seen and all(seen)                                        # 시간외 시세로 판단
+    # 같은 프리장에 속보 악재로 '전부 매도' 표시 → 바로 팖
+    dc.mark_news_sells(live, ["OLD"], "악재", now)
+    live.s["checked"] = 0
+    dc.live_step(live, now + timedelta(minutes=1), q)
+    assert calls[-1][:2] == ("sell", "OLD") and "OLD" not in live.s["positions"]
+    # 장 쉬는 시간(밤 9시 이후)엔 아무것도 안 함
+    n = len(calls)
+    dc.live_step(live, datetime(2026, 12, 9, 21, 0, tzinfo=ET), q)
+    assert len(calls) == n

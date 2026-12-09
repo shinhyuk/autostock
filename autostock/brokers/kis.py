@@ -450,7 +450,10 @@ class KISBroker:
         지정가가 매도호가보다 높으므로 매도호가에 즉시 체결된다 (실제 체결가는 보통 지금 호가 근처)."""
         bk = self.book(symbol) if self.book else None
         base = max(ref_price, bk[1]) if bk and bk[1] else ref_price
-        return self._order("buy", symbol, qty, round(base * (1 + pct / 100), 2))
+        px = base * (1 + pct / 100)
+        if _extended():             # 시간외는 호가가 얇아 매도호가가 멀 수 있음 → 지금가보다 6% 넘게는 안 씀
+            px = min(px, ref_price * 1.06)
+        return self._order("buy", symbol, qty, round(px, 2))
 
     def sell(self, symbol: str, qty: int, ref_price: float) -> Fill | None:
         return self._order("sell", symbol, qty, self._limit("sell", symbol, ref_price))
