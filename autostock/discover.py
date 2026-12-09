@@ -252,6 +252,7 @@ def rule_plan(entry: float, a: float | None) -> dict:
             "size_mult": min(max(RISK_REF / sp, 0.5), 1.5)}
 
 
+DAILY_ORDERS = 8              # 하루 실주문(매수) 최대 횟수 — 잘못된 반복 매수를 막는 안전장치 (12/4 사고 뒤)
 FULL_MSG = "보유 종목 수가 한도 {m}개에 참 (지금 {n}개) → 자리 나면 삼"
 CASH_USE = 0.97               # 주문 가능 금액 중 실제로 쓰는 비율 (수수료·가격 변동 여유)
 ALL_CASH_FRAC = 0.25          # 계좌 현금 전부 모드: 종목당 기준 = (AI 보유 + 주문 가능 현금)의 25% × 위험·확신도 배수
@@ -379,7 +380,7 @@ class Book:
                 return "이미 계좌에 있는 종목", True
             if any(o["symbol"] == sym for o in acct["open"]):
                 return "미체결 주문이 걸려 있는 종목", True
-        if len(today) >= self.max_pos:
+        if len(today) >= DAILY_ORDERS:                # 12/10: 보유 종목 수 한도는 없앴지만(사용자), 하루 주문 횟수 안전 한도는 따로 둠
             return f"오늘 주문 {len(today)}번 — 하루 한도", False
         if self.cash_fn:
             return "", False                                  # 계좌 현금 전부 모드: 예산 한도는 증권사 주문 가능 금액으로 (매수 직전 확인)

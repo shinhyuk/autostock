@@ -2229,7 +2229,9 @@ def test_live_buy_checks_real_account_before_ordering(tmp_path):
     assert calls == ["AAA"]                                         # 계좌에 있는 FTNT·미체결 걸린 BFLY 는 안 삼
     tr = [json.loads(x) for x in open(live.p("trades.jsonl"))]
     assert {x["symbol"]: x["why"] for x in tr if x["kind"] == "skip"} == {"FTNT": "이미 계좌에 있는 종목", "BFLY": "미체결 주문이 걸려 있는 종목"}
-    # 하루 주문 한도: 팔고 나서 자리가 나도 그날은 최대 종목 수(2)만큼만 주문
+    # 하루 주문 한도(DAILY_ORDERS, 보유 종목 수 한도와 따로): 팔고 나서 자리가 나도 그날은 그만큼만 주문
+    old = dc.DAILY_ORDERS
+    dc.DAILY_ORDERS = 2
     live.s["orders"].append(_live_order("BBB", 10.0, now)); live.s["checked"] = 0
     live.step(now + timedelta(minutes=5), q)
     assert calls == ["AAA", "BBB"]
@@ -2237,6 +2239,7 @@ def test_live_buy_checks_real_account_before_ordering(tmp_path):
     live.s["orders"].append(_live_order("CCC", 10.0, now))
     live.step(now + timedelta(minutes=10), q)
     assert calls == ["AAA", "BBB"] and live.s["orders"][0]["err"].startswith("오늘 주문 2번")
+    dc.DAILY_ORDERS = old
     # 계좌 조회가 안 되면 사지 않음
     live2 = dc.Book(str(tmp_path / "l2"), 1400, 1_000_000, 0.2, 5, trader, account_fn=lambda: (_ for _ in ()).throw(RuntimeError("x")))
     live2.s["orders"].append(_live_order("DDD", 10.0, now))
