@@ -104,12 +104,48 @@ def trading_day(d: date) -> bool:
     return d.weekday() < 5 and d.isoformat() not in KR_HOLIDAYS
 
 
+NXT_PRE, NXT_POST = ((8, 0), (8, 50)), ((15, 30), (20, 0))   # 넥스트레이드 프리·애프터마켓 (12/9 사용자: 시간외도 바로 사)
+
+
 def session(now: datetime) -> str:
+    """'regular' (09:00~15:20) · 'pre' (넥스트레이드 08:00~08:50) · 'post' (넥스트레이드 15:30~20:00) · ''."""
     now = now.astimezone(KST)
     if not trading_day(now.date()):
         return ""
     t = (now.hour, now.minute)
-    return "regular" if OPEN_T <= t < CLOSE_T else ""
+    if OPEN_T <= t < CLOSE_T:
+        return "regular"
+    if NXT_PRE[0] <= t < NXT_PRE[1]:
+        return "pre"
+    if NXT_POST[0] <= t < NXT_POST[1]:
+        return "post"
+    return ""
+
+
+def nxt_chart(broker, fallback=None):
+    """시간외(넥스트레이드) 지금가를 5분봉 한 개처럼 돌려주는 시세 함수. 일봉 등은 야후 그대로.
+    NXT 에서 안 거래되는 종목이면 야후(정규장 종가)로 — 주문은 증권사가 거절하고 정규장에 다시 시도한다."""
+    fb = fallback or chart
+
+    def q(sym, rng="5d", interval="5m", prepost=True):
+        if interval != "5m":
+            return fb(sym, rng, interval)
+        x = broker.nxt_quote(code(sym)) if code(sym) else None
+        if not x:
+            return fb(sym, rng, interval)
+        px = x["last"]
+        return {"meta": {"nxt": True}, "bars": [(int(time.time()), px, px, px, px, 0)]}
+    return q
+
+
+def step_now(live, now: datetime, quote_fn=chart, broker=None) -> None:
+    """실계좌 한 번 점검: 정규장은 전부, 넥스트레이드 시간외는 사기·장전 점검·속보 매도만 (손절은 정규장 가격으로)."""
+    sess = session(now)
+    if sess == "regular":
+        live.step(now, quote_fn)
+    elif sess in ("pre", "post"):
+        br = broker or _live.get("broker")
+        live.step(now, nxt_chart(br, quote_fn) if br and quote_fn is chart else quote_fn, ext=True)
 
 
 def market_open_today(now: datetime, quote_fn=us.chart) -> bool:
@@ -289,10 +325,16 @@ def loop(cfg_fn, stop: threading.Event, every: float = 60, live_cfg_fn=None) -> 
                     live = live_book(live_cfg_fn) if live_cfg_fn else None
                     if live:
                         live.step(now, chart)
+            elif sess in ("pre", "post") and live_cfg_fn:     # 넥스트레이드 시간외: 바로 사기·속보 매도 (중복 매수 방지 장치는 그대로)
+                with us.LOCK:
+                    live = live_book(live_cfg_fn)
+                    if live:
+                        step_now(live, now)
             lv = live_book(live_cfg_fn) if live_cfg_fn else None
             nxt = next_run(now)
-            where = ("장중 · 1분마다 사고팔기 점검" if opened else "장중인데 오늘 코스피 시세가 아직 없음 (휴장?)" if sess
-                     else "장 쉬는 시간")
+            where = ("장중 · 1분마다 사고팔기 점검" if opened else
+                     "넥스트레이드 시간외 · 바로 사고팔기 (손절은 정규장 가격으로)" if sess in ("pre", "post") else
+                     "장중인데 오늘 코스피 시세가 아직 없음 (휴장?)" if sess else "장 쉬는 시간")
             us.beat(cfg.data_dir, "kr", f"{where} · {'실매매 켜짐' if lv else '추천만'} · AI 보유 {len(lv.s['positions']) if lv else 0}"
                     f" · 주문 대기 {len(lv.s['orders']) if lv else 0}" + (f" · 다음 추천 {nxt:%m/%d %H:%M}" if nxt else ""))
         except Exception as e:
@@ -402,7 +444,7 @@ def name_news(name_of: dict):
 
 def news_watch_on(now: datetime) -> bool:
     now = now.astimezone(KST)
-    return trading_day(now.date()) and NEWS_FROM <= (now.hour, now.minute) < CLOSE_T
+    return trading_day(now.date()) and NEWS_FROM <= (now.hour, now.minute) < NXT_POST[1]   # 넥스트레이드 애프터마켓 끝(20:00)까지
 
 
 def news_step(cfg, folder: str, live_fn, now: datetime, fetch=None, screen=None, quote_fn=chart, atr_fn=None,
@@ -470,14 +512,16 @@ def news_step(cfg, folder: str, live_fn, now: datetime, fetch=None, screen=None,
             live = live_fn()
             if live:
                 sold = us.mark_news_sells(live, [code(x) for x in alert.sells], f"{alert.headline[:80]} · {alert.why}"[:160], now, tz=KST)
-                if sold and session(now) == "regular":
-                    live.step(now, quote_fn)
+                if sold:
+                    step_now(live, now, quote_fn)            # 12/9: 시간외(넥스트레이드)에도 바로 팖
         if sold:
             us._log(folder, "news.jsonl", {"ts": now.isoformat(), "kind": "sell_event", "headline": alert.headline, "sold": sold})
     if not alert.is_event or alert.confidence < 0.55 or not alert.picks or st.get("event_n", 0) >= us.EVENT_MAX_PER_DAY:
         return {"alert": alert.model_dump(), "bought": [], "sold": sold}
     st["event_n"] = st.get("event_n", 0) + 1
     us._save_news_state(folder, st)
+    if session(now) in ("pre", "post") and quote_fn is chart and _live.get("broker"):
+        quote_fn = nxt_chart(_live["broker"])                 # 시간외 속보: 넥스트레이드 지금가로 매수가·뒤쫓기 판단
     picks = us.event_picks(alert, quote_fn, atr_fn or atr_pct)
     first = min((h["ts"] for h in new if h["title"] == alert.headline), default=None)
     with us.LOCK:
@@ -488,8 +532,8 @@ def news_step(cfg, folder: str, live_fn, now: datetime, fetch=None, screen=None,
             rows = verify_names(rows, (name_fn or _live["broker"].name))
             guarded = us.chase_guard(rows, quote_fn)
             bought = us.buy_now(guarded, live, now, n=3, min_conf=us.FAST_MIN_CONF)
-            if bought and session(now) == "regular":
-                live.step(now, quote_fn)
+            if bought:                                    # 12/9 사용자: 시간외도 바로 사 → 넥스트레이드 지정가로
+                step_now(live, now, quote_fn)
     us._log(folder, "news.jsonl", {"ts": now.isoformat(), "kind": "event", "headline": alert.headline, "picks": [r["symbol"] for r in rows],
                                    "bought": bought, "news_ts": first, "sec": round(time.time() - t0, 1),
                                    "reasons": {p.symbol: p.thesis for p in picks.picks},
@@ -513,7 +557,7 @@ def news_loop(cfg_fn, stop: threading.Event, live_cfg_fn=None, every: float = us
                 us.beat(cfg.data_dir, "kr_news", f"{us.NEWS_EVERY}초마다 확인 중 · 오늘 새 제목 {ds.get('heads', 0)}개 · AI 판단 {ds.get('judged', 0)}번"
                         + (f" · 방금: {'사건! ' + r['alert']['headline'][:60] if r['alert']['is_event'] else '사건 아님'}" if r else " · 방금: 새 제목 없음"))
             else:
-                us.beat(cfg.data_dir, "kr_news", "장 시간 아님 · 대기 (평일 07:30 ~ 15:20 감시)")
+                us.beat(cfg.data_dir, "kr_news", "장 시간 아님 · 대기 (평일 07:30 ~ 20:00 감시)")
         except Exception as e:
             log.info("국내 속보 감시 실패: %s", e)
             try:

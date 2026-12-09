@@ -2637,7 +2637,7 @@ def test_kr_verify_names_and_news_step(tmp_path):
                            lambda c: {"111111": "가나전자", "222222": "엉뚱바이오"}.get(c, ""))
     assert [r.get("hard", "") for r in rows] == ["", "name", "name"]
     now = datetime(2026, 12, 7, 10, 0, tzinfo=kr.KST)
-    assert kr.news_watch_on(datetime(2026, 12, 7, 7, 40, tzinfo=kr.KST)) and not kr.news_watch_on(datetime(2026, 12, 7, 15, 30, tzinfo=kr.KST))
+    assert kr.news_watch_on(datetime(2026, 12, 7, 7, 40, tzinfo=kr.KST)) and kr.news_watch_on(datetime(2026, 12, 7, 15, 30, tzinfo=kr.KST)) and not kr.news_watch_on(datetime(2026, 12, 7, 20, 0, tzinfo=kr.KST))
     calls = []
     live = dc.Book(str(tmp_path / "live"), 1.0, 1e12, dc.ALL_CASH_FRAC, 8, lambda s_, y, q, r: calls.append((s_, y, q)) or (q, r),
                    rules=True, atr_fn=lambda s_: 0.05, market="kr", account_fn=lambda: {"holdings": [], "open": []},
@@ -2833,4 +2833,75 @@ def test_extended_hours_buys_now_but_no_stop(tmp_path):
     # 장 쉬는 시간(밤 9시 이후)엔 아무것도 안 함
     n = len(calls)
     dc.live_step(live, datetime(2026, 12, 9, 21, 0, tzinfo=ET), q)
+    assert len(calls) == n
+
+
+def test_kr_nextrade_after_hours(tmp_path):
+    """12/9 사용자: 국장도 시간외 바로 → 넥스트레이드 08:00~08:50 · 15:30~20:00 에 NXT 지정가로 사고팖 (손절은 정규장만)."""
+    from types import SimpleNamespace as N
+    from autostock import discover as dc, discover_kr as kr
+    from autostock.brokers import kis
+    K = kr.KST
+    assert [kr.session(datetime(2026, 12, 9, h, m, tzinfo=K)) for h, m in ((7, 59), (8, 0), (8, 50), (9, 0), (15, 25), (15, 30), (19, 59), (20, 0))] \
+        == ["", "pre", "", "regular", "", "post", "post", ""]
+    assert kr.session(datetime(2026, 12, 12, 16, 0, tzinfo=K)) == ""                       # 토요일
+    assert kis.kr_ext_now(datetime(2026, 12, 9, 16, 0, tzinfo=K)) and not kis.kr_ext_now(datetime(2026, 12, 9, 10, 0, tzinfo=K))
+    # 호가 단위·지정가
+    assert [kis.kr_tick(p) for p in (1500, 3000, 15000, 30000, 150000, 300000, 800000)] == [1, 5, 10, 50, 100, 500, 1000]
+    assert kis.KISDomesticBroker.nxt_limit("buy", {"last": 10000, "ask": 10050, "bid": 9990}) == 10260   # 10050×1.02=10251 → 10원 단위 올림
+    assert kis.KISDomesticBroker.nxt_limit("buy", {"last": 10000, "ask": 12000, "bid": 0}) == 10500      # 지금가 +5% 넘게는 안 씀
+    assert kis.KISDomesticBroker.nxt_limit("sell", {"last": 10000, "ask": 0, "bid": 9900}) == 9700       # 9900×0.98=9702 → 내림
+
+    # 증권사: 시간외면 NXT 지정가, 정규장이면 KRX 시장가
+    class C:
+        env = "real"
+        def __init__(s): s.calls = []
+        def call(s, m, path, tr, body):
+            s.calls.append((path, tr, body))
+            if path.endswith("inquire-price"):
+                return {"output": {"stck_prpr": "10000"}}
+            if path.endswith("inquire-asking-price-exp-ccn"):
+                return {"output1": {"askp1": "10050", "bidp1": "9990"}}
+            if path.endswith("order-cash"):
+                s.held += int(body["ORD_QTY"])
+                return {"output": {"ODNO": "1", "KRX_FWDG_ORD_ORGNO": "0"}}
+            if path.endswith("inquire-balance"):
+                return {"output1": [{"pdno": "111111", "hldg_qty": str(s.held), "pchs_avg_pric": "10040", "prpr": "10040"}] if s.held else []}
+            return {"output1": []}
+    c = C(); c.held = 0
+    br = kis.KISDomesticBroker(c, "12345678"); br.timeout = 3
+    import autostock.brokers.kis as kmod
+    old = kmod.kr_ext_now
+    try:
+        kmod.kr_ext_now = lambda now=None: True
+        f = br.buy_now("111111", 3, 10000)
+        o = [x for x in c.calls if x[0].endswith("order-cash")][-1][2]
+        assert f and f.qty == 3 and o["EXCG_ID_DVSN_CD"] == "NXT" and o["ORD_DVSN"] == "00" and o["ORD_UNPR"] == "10260"
+        kmod.kr_ext_now = lambda now=None: False
+        br.buy_now("111111", 1, 10000)
+        o = [x for x in c.calls if x[0].endswith("order-cash")][-1][2]
+        assert o["EXCG_ID_DVSN_CD"] == "KRX" and o["ORD_DVSN"] == "01"
+    finally:
+        kmod.kr_ext_now = old
+
+    # 장부: 애프터마켓에 대기 주문은 바로 사고, 시간외 가격이 손절선 아래여도 손절은 안 함
+    now = datetime(2026, 12, 9, 16, 0, tzinfo=K)
+    calls = []
+    def trader(side, sym, qty, ref):
+        calls.append((side, sym)); trader.sent = True
+        return qty, ref
+    trader.account = lambda: {"holdings": [{"symbol": "222222", "qty": 5, "avg": 10000, "last": 8000}], "open": []}
+    live = dc.Book(str(tmp_path / "l"), 1.0, 1e12, dc.ALL_CASH_FRAC, 8, trader, rules=True, atr_fn=lambda s_: 0.05, market="kr",
+                   cash_fn=lambda s_, p: 5_000_000)
+    live.s["positions"]["222222"] = {"qty": 5, "entry": 10000, "stop": 9000, "target": 13000, "plan": "trail", "atr": 500, "high": 10000,
+                                     "ts": (now - timedelta(days=2)).isoformat(), "until": (now + timedelta(days=30)).isoformat()}
+    live.s["orders"].append({"symbol": "111111", "buy_below": 10000, "stop": 9000, "target": 12000, "horizon_days": 10, "ts": now.isoformat(),
+                             "expires": (now + timedelta(days=3)).isoformat(), "thesis": "x", "theme": "x", "confidence": .8})
+    class B:
+        def nxt_quote(self, c_):
+            return {"last": 8000.0 if c_ == "222222" else 10000.0, "ask": 0, "bid": 0}
+    kr.step_now(live, now, broker=B())
+    assert calls == [("buy", "111111")] and "222222" in live.s["positions"]
+    n = len(calls)
+    kr.step_now(live, datetime(2026, 12, 9, 21, 0, tzinfo=K), broker=B())                  # 20시 이후엔 아무것도 안 함
     assert len(calls) == n

@@ -460,6 +460,29 @@ class KISBroker:
 
 
 # ── 국내 주식 (코스피·코스닥) ─────────────────────────────────
+# 12/9 사용자 '국장도 시간외 바로 사': 넥스트레이드(NXT) 프리마켓 08:00~08:50 · 애프터마켓 15:30~20:00 에 지정가로 주문.
+NXT_PRE, NXT_POST = ((8, 0), (8, 50)), ((15, 30), (20, 0))
+
+
+def kr_ext_now(now: datetime | None = None) -> bool:
+    """지금이 넥스트레이드 프리·애프터마켓 시간인지 (평일 기준, 휴장일은 부르는 쪽이 거른다)."""
+    now = (now or datetime.now(KST)).astimezone(KST)
+    t = (now.hour, now.minute)
+    return now.weekday() < 5 and (NXT_PRE[0] <= t < NXT_PRE[1] or NXT_POST[0] <= t < NXT_POST[1])
+
+
+def kr_tick(px: float) -> int:
+    """국내 주식 호가 단위 (2023년 개편, 코스피·코스닥 공통). ETF 는 5원 단위라 이 값의 배수면 맞다."""
+    for lim, t in ((2000, 1), (5000, 5), (20000, 10), (50000, 50), (200000, 100), (500000, 500)):
+        if px < lim:
+            return t
+    return 1000
+
+
+def kr_round(px: float, up: bool) -> int:
+    t = kr_tick(px)
+    return int(-(-px // t) * t) if up else int(px // t * t)
+
 # TR ID·항목은 공식 샘플 examples_llm/domestic_stock (order_cash · inquire_balance · inquire_psbl_rvsecncl ·
 # inquire_psbl_order · order_rvsecncl · inquire_daily_ccld) 을 따른다. 종목은 6자리 코드, 금액은 원.
 class KISDomesticBroker:
@@ -572,23 +595,53 @@ class KISDomesticBroker:
     def _avg(self, code: str) -> float | None:
         return next((h["avg"] for h in self.holdings() if h["symbol"] == code and h["avg"]), None)
 
-    def _cancel(self, code: str, odno: str, orgno: str) -> None:
+    def nxt_quote(self, code: str) -> dict | None:
+        """넥스트레이드 지금가·1호가 {last, ask, bid}. NXT 에서 안 거래되는 종목이면 None."""
+        try:
+            j = self.c.call("GET", "/uapi/domestic-stock/v1/quotations/inquire-price", "FHKST01010100",
+                            {"FID_COND_MRKT_DIV_CODE": "NX", "FID_INPUT_ISCD": code})
+        except KISError:
+            return None
+        last = _num((j.get("output") or {}).get("stck_prpr"))
+        if last <= 0:
+            return None
+        ask = bid = 0.0
+        try:
+            k = self.c.call("GET", "/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn", "FHKST01010200",
+                            {"FID_COND_MRKT_DIV_CODE": "NX", "FID_INPUT_ISCD": code})
+            o = k.get("output1") or {}
+            ask, bid = _num(o.get("askp1")), _num(o.get("bidp1"))
+        except KISError:
+            pass
+        return {"last": last, "ask": ask, "bid": bid}
+
+    @staticmethod
+    def nxt_limit(side: str, q: dict) -> int:
+        """시간외(NXT)는 시장가가 없어 바로 체결될 지정가: 매수 = 매도1호가(없으면 지금가)+2%, 지금가+5% 넘지 않게.
+        매도 = 매수1호가(없으면 지금가)−2%, 지금가−5% 밑으로는 안 내림. 호가 단위로 맞춤."""
+        last = q["last"]
+        if side == "buy":
+            return kr_round(min(max(last, q.get("ask") or 0) * 1.02, last * 1.05), up=True)
+        b = q.get("bid") or last
+        return kr_round(max(min(last, b) * 0.98, last * 0.95), up=False)
+
+    def _cancel(self, code: str, odno: str, orgno: str, excg: str = "KRX") -> None:
         try:
             self.c.call("POST", "/uapi/domestic-stock/v1/trading/order-rvsecncl", self.v + "TTC0013U",
                         {"CANO": self.cano, "ACNT_PRDT_CD": self.prdt, "KRX_FWDG_ORD_ORGNO": orgno, "ORGN_ODNO": odno,
-                         "ORD_DVSN": "01", "RVSE_CNCL_DVSN_CD": "02", "ORD_QTY": "0", "ORD_UNPR": "0",
-                         "QTY_ALL_ORD_YN": "Y", "EXCG_ID_DVSN_CD": "KRX"})
+                         "ORD_DVSN": "00" if excg == "NXT" else "01", "RVSE_CNCL_DVSN_CD": "02", "ORD_QTY": "0", "ORD_UNPR": "0",
+                         "QTY_ALL_ORD_YN": "Y", "EXCG_ID_DVSN_CD": excg})
         except KISError as e:
             log.warning("국내 주문 취소 실패(이미 체결됐을 수 있음): %s", e)
 
-    def _fill_price(self, code: str, side: str, odno: str) -> float | None:
+    def _fill_price(self, code: str, side: str, odno: str, excg: str = "KRX") -> float | None:
         try:
             d = datetime.now(KST).strftime("%Y%m%d")
             j = self.c.call("GET", "/uapi/domestic-stock/v1/trading/inquire-daily-ccld", self.v + "TTC0081R",
                             {"CANO": self.cano, "ACNT_PRDT_CD": self.prdt, "INQR_STRT_DT": d, "INQR_END_DT": d,
                              "SLL_BUY_DVSN_CD": "01" if side == "sell" else "02", "PDNO": code, "CCLD_DVSN": "01",
                              "INQR_DVSN": "00", "INQR_DVSN_3": "00", "ORD_GNO_BRNO": "", "ODNO": odno, "INQR_DVSN_1": "",
-                             "CTX_AREA_FK100": "", "CTX_AREA_NK100": "", "EXCG_ID_DVSN_CD": "KRX"})
+                             "CTX_AREA_FK100": "", "CTX_AREA_NK100": "", "EXCG_ID_DVSN_CD": excg})
             for r in j.get("output1") or []:
                 if r.get("odno") == odno and _num(r.get("avg_prvs")) > 0:
                     return _num(r["avg_prvs"])
@@ -597,10 +650,19 @@ class KISDomesticBroker:
         return None
 
     def _order(self, side: str, code: str, qty: int) -> Fill | None:
-        """시장가 주문 → 20초 안에 잔고로 체결 확인, 안 되면 남은 수량 취소."""
+        """정규장: KRX 시장가. 넥스트레이드 프리·애프터마켓: NXT 지정가(바로 체결되는 값).
+        → 20초 안에 잔고로 체결 확인, 안 되면 남은 수량 취소."""
         tr = self.v + ("TTC0012U" if side == "buy" else "TTC0011U")
-        body = {"CANO": self.cano, "ACNT_PRDT_CD": self.prdt, "PDNO": code, "ORD_DVSN": "01", "ORD_QTY": str(qty),
-                "ORD_UNPR": "0", "EXCG_ID_DVSN_CD": "KRX", "SLL_TYPE": "01" if side == "sell" else "", "CNDT_PRIC": ""}
+        excg, dvsn, unpr = "KRX", "01", "0"
+        if kr_ext_now():
+            if self.v == "V":
+                raise KISError("모의투자는 넥스트레이드 시간외 주문을 지원하지 않습니다")
+            q = self.nxt_quote(code)
+            if not q:
+                raise KISError("넥스트레이드 시세 없음 (NXT 에서 거래 안 되는 종목일 수 있음 → 정규장에 다시 시도)")
+            excg, dvsn, unpr = "NXT", "00", str(self.nxt_limit(side, q))
+        body = {"CANO": self.cano, "ACNT_PRDT_CD": self.prdt, "PDNO": code, "ORD_DVSN": dvsn, "ORD_QTY": str(qty),
+                "ORD_UNPR": unpr, "EXCG_ID_DVSN_CD": excg, "SLL_TYPE": "01" if side == "sell" else "", "CNDT_PRIC": ""}
         before = self._qty(code)
         self.order_state = "sending"
         try:
@@ -611,7 +673,7 @@ class KISDomesticBroker:
         self.order_state = "sent"
         o = j.get("output") or {}
         odno, orgno = o.get("ODNO", ""), o.get("KRX_FWDG_ORD_ORGNO", "")
-        log.info("국내 주문 접수 %s %s x%d 시장가 (주문번호 %s)", side, code, qty, odno)
+        log.info("국내 주문 접수 %s %s x%d %s (주문번호 %s)", side, code, qty, f"NXT 지정가 {unpr}원" if excg == "NXT" else "시장가", odno)
         filled, deadline = 0, time.time() + self.timeout
         while time.time() < deadline:
             time.sleep(2)
@@ -619,13 +681,13 @@ class KISDomesticBroker:
             if filled >= qty:
                 break
         if filled < qty:
-            self._cancel(code, odno, orgno)
+            self._cancel(code, odno, orgno, excg)
             time.sleep(1.5)
             filled = abs(self._qty(code) - before)
         if filled <= 0:
             log.warning("국내 체결 확인 안 됨(취소 요청함): %s %s 주문번호 %s", side, code, odno)
             return None
-        px = self._fill_price(code, side, odno) or (self._avg(code) if side == "buy" else None)
+        px = self._fill_price(code, side, odno, excg) or (self._avg(code) if side == "buy" else None)
         return Fill(code, side, min(filled, qty), px or 0.0)
 
     def buy_now(self, code: str, qty: int, ref_price: float) -> Fill | None:
