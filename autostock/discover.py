@@ -252,6 +252,7 @@ def rule_plan(entry: float, a: float | None) -> dict:
             "size_mult": min(max(RISK_REF / sp, 0.5), 1.5)}
 
 
+FULL_MSG = "보유 종목 수가 한도 {m}개에 참 (지금 {n}개) → 자리 나면 삼"
 CASH_USE = 0.97               # 주문 가능 금액 중 실제로 쓰는 비율 (수수료·가격 변동 여유)
 ALL_CASH_FRAC = 0.25          # 계좌 현금 전부 모드: 종목당 기준 = (AI 보유 + 주문 가능 현금)의 25% × 위험·확신도 배수
 MAX_ONE_FRAC = 0.5             # 실계좌: 한 종목에 예산의 절반 넘게는 안 넣음
@@ -568,6 +569,14 @@ class Book:
                                               "pnl_pct": round(pnl, 2), "why": why, "entry": pos["entry"], "entry_ts": pos["ts"]})
                     del self.s["positions"][sym]
             for o in [o for o in self.s["orders"] if o["symbol"] == sym]:
+                full = FULL_MSG.format(n=len(self.s["positions"]), m=self.max_pos)
+                if o.get("err", "").startswith("보유 종목 수가 한도") and (len(self.s["positions"]) < self.max_pos or o["err"] != full):
+                    o.pop("err", None)                        # 자리가 났거나 숫자가 바뀜
+                if lo <= o["buy_below"] and len(self.s["positions"]) >= self.max_pos and sym not in self.s["positions"]:
+                    if o.get("err") != full:                  # 12/10: 살 구간인데 한도가 차서 조용히 안 사던 것 → 이유를 남김
+                        self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "block", "symbol": sym, "why": full})
+                    o["err"] = full
+                    continue
                 if lo <= o["buy_below"] and len(self.s["positions"]) < self.max_pos and sym not in self.s["positions"]:
                     eq = self.equity(prices)
                     entry = o["buy_below"]

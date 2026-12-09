@@ -2938,3 +2938,29 @@ def test_order_bar_shows_current_price():
     assert "살 구간" in h and "class=ok" in h
     assert "다음 점검" in web.order_bar(468.65, None, 430, 520, usd)
     assert "$10.00" in web.order_bar(10, 10, None, None, usd)                      # 손절·목표 없어도 됨
+
+
+def test_full_book_order_shows_reason(tmp_path):
+    """12/10: 살 구간인데 보유 종목 수 한도가 차서 아무 표시 없이 안 사던 것 → 이유를 주문에 남기고, 자리 나면 지움."""
+    from autostock import discover as dc, web
+    calls = []
+    def trader(side, sym, qty, ref):
+        calls.append((side, sym)); trader.sent = True
+        return qty, ref
+    trader.account = lambda: {"holdings": [{"symbol": "AAA", "qty": 1, "avg": 10, "last": 10}], "open": []}
+    live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 1, trader, rules=True, atr_fn=lambda s_: 0.05)
+    now = datetime(2026, 12, 9, 10, 0, tzinfo=ET)
+    live.s["positions"]["AAA"] = {"qty": 1, "entry": 10, "stop": 5, "target": 20, "plan": "trail", "atr": .5, "high": 10,
+                                  "ts": now.isoformat(), "until": (now + timedelta(days=30)).isoformat()}
+    live.s["orders"].append(_live_order("EROC", 7.0, now))
+    t = int(now.timestamp())
+    q = lambda sym, rng="5d", interval="5m", prepost=False: {"meta": {}, "bars": [(t, 6.9, 6.9, 6.9, 6.9, 1)] if sym == "EROC" else [(t, 10, 10, 10, 10, 1)]}
+    live.step(now, q)
+    o = live.s["orders"][0]
+    assert not calls and o["err"] == "보유 종목 수가 한도 1개에 참 (지금 1개) → 자리 나면 삼"
+    h = web.order_bar(7.0, 6.9, 6, 9, lambda v: f"${v}", o["err"])
+    assert "살 구간이지만 대기" in h and "class=wt" in h
+    live.max_pos = 2                                                            # 한도를 올리면 바로 삼
+    live.s["checked"] = 0
+    live.step(now + timedelta(minutes=1), q)
+    assert calls == [("buy", "EROC")]

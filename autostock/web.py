@@ -830,7 +830,7 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
                         + (f"<div class=s style='color:var(--warn)'>{e(o['err'])}</div>" if o.get("err") else
                            f"<div class=s>{e(o.get('theme', ''))}</div>")
                         + f"</div><div class=r><span class='bd wait'>${o['buy_below']:.2f} 이하</span></div></div>"
-                        + order_bar(o["buy_below"], prices.get(o["symbol"]), o.get("stop"), o.get("target"), usd) + "</div>"
+                        + order_bar(o["buy_below"], prices.get(o["symbol"]), o.get("stop"), o.get("target"), usd, o.get("err", "")) + "</div>"
                         for o in st["orders"])
         items += "".join(f"<div class=it>{_logo(x['symbol'])}<div class=nm><div class=n>{e(x['symbol'])}</div>"
                          f"<div class=s>{x['qty']}주 · 체결되면 AI가 관리</div></div>"
@@ -1091,7 +1091,7 @@ def render_kr(cfg, lc, view: str) -> str:
             items = "".join(f"<div class=hr><div class=it><div class=nm><div class=n>{e(o['symbol'])}</div>"
                             + (f"<div class=s style='color:var(--warn)'>{e(o['err'])}</div>" if o.get("err") else f"<div class=s>{e(o.get('theme', ''))}</div>")
                             + f"</div><div class=r><span class='bd wait'>{w(o['buy_below'])} 이하</span></div></div>"
-                            + order_bar(o["buy_below"], prices.get(o["symbol"]), o.get("stop"), o.get("target"), w).replace(
+                            + order_bar(o["buy_below"], prices.get(o["symbol"]), o.get("stop"), o.get("target"), w, o.get("err", "")).replace(
                                 "class=plan2", "class=plan2 style='margin-left:0'", 1) + "</div>"
                             for o in st["orders"])
             out.append(f"<h2>국내 주문 중</h2><section class='card tl'>{items}</section>")
@@ -1170,7 +1170,7 @@ def _meter(c: float, base: float) -> str:
             f"<u style='left:{base * 100:.0f}%'></u></div>")
 
 
-def order_bar(buy: float, cur: float | None, stop: float | None, tgt: float | None, money) -> str:
+def order_bar(buy: float, cur: float | None, stop: float | None, tgt: float | None, money, err: str = "") -> str:
     """매수 대기 종목 막대 (12/9 사용자: 매수가만 있고 지금가가 없음). 왼쪽 손절 ~ 오른쪽 목표, 초록 구간 = 매수가 이하(살 구간),
     세로 눈금 = 매수가, 점·말풍선 = 지금 가격 (살 구간이면 초록, 아직 위면 주황)."""
     if not cur:
@@ -1182,8 +1182,9 @@ def order_bar(buy: float, cur: float | None, stop: float | None, tgt: float | No
     b, c = at(buy), at(cur)
     gap = (buy / cur - 1) * 100
     ok = cur <= buy * 1.01
-    k = "ok" if ok else "wt"
-    note = "살 구간 — 다음 점검(1분 안)에 주문" if ok else f"{-gap:.1f}% 더 내려오면 삼"
+    k = "ok" if ok and not err else "wt"
+    note = ("<b style='color:var(--warn)'>살 구간이지만 대기 — 위 이유</b>" if ok and err else
+            "살 구간 — 다음 점검(1분 안)에 주문" if ok else f"{-gap:.1f}% 더 내려오면 삼")
     return (f"<div class=plan2><div class=bar2><span class=zb style='width:{b:.1f}%'></span>"
             f"<u style='left:{b:.1f}%'></u><i class={k} style='left:{c:.1f}%'></i>"
             f"<b class='nowt {k}' style='left:clamp(58px,{c:.1f}%,calc(100% - 58px))'><span>{money(cur)} · 매수가 {(cur / buy - 1) * 100:+.1f}%</span></b></div>"
