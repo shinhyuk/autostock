@@ -691,12 +691,15 @@ details.more>summary{list-style:none;cursor:pointer;font-size:13px;color:var(--m
 .lg{flex:none;width:40px;height:40px;border-radius:50%;display:grid;place-items:center;font-size:11px;font-weight:800;letter-spacing:-.02em;color:#fff;background:hsl(var(--h) 52% 46%)}
 .tl .hr{border-top:1px solid var(--line);padding:13px 0}.tl .hr:first-child{border-top:0}.tl .hr .it{border:0;padding:0}
 .tl .px2{margin:6px 0 0 52px;font-size:13px;color:var(--mut);font-variant-numeric:tabular-nums}.tl .px2 b{color:var(--fg);font-weight:650}.tl .px2 b.up{color:var(--up)}.tl .px2 b.dn{color:var(--dn)}
-.tl .plan2{margin:10px 0 0 52px}.bar2{position:relative;height:6px;border-radius:3px;background:var(--track)}
-.bar2 .zl,.bar2 .zg{position:absolute;top:0;height:6px}.bar2 .zl{left:0;border-radius:3px 0 0 3px;background:color-mix(in srgb,var(--dn) 28%,transparent)}
+.plan2{padding-top:24px}.tl .plan2{margin:10px 0 0 52px}.bar2{position:relative;height:8px;border-radius:4px;background:var(--track)}
+.bar2 .zl,.bar2 .zg{position:absolute;top:0;height:8px}.bar2 .zl{left:0;border-radius:3px 0 0 3px;background:color-mix(in srgb,var(--dn) 28%,transparent)}
 .bar2 .zg{border-radius:0 3px 3px 0;background:color-mix(in srgb,var(--up) 28%,transparent)}
 .lbl2{font-size:11.5px;color:var(--mut);margin-top:3px;font-variant-numeric:tabular-nums}.lbl2 .up{color:var(--up)}.lbl2 .dn{color:var(--dn)}
-.bar2 u{position:absolute;top:-3px;width:2px;height:12px;margin-left:-1px;background:var(--mut);text-decoration:none}
-.bar2 i{position:absolute;top:-4px;width:10px;height:10px;margin-left:-5px;margin-top:1px;border-radius:50%;background:var(--fg);border:2px solid var(--card)}
+.bar2 u{position:absolute;top:-4px;width:2px;height:16px;margin-left:-1px;background:var(--mut);text-decoration:none}
+.bar2 i{position:absolute;top:-6px;width:20px;height:20px;margin-left:-10px;border-radius:50%;background:currentColor;border:3px solid var(--card);box-shadow:0 0 0 2px currentColor,0 1px 5px rgba(0,0,0,.3);z-index:2}
+.bar2 i.up,.bar2 .nowt.up{color:var(--up)}.bar2 i.dn,.bar2 .nowt.dn{color:var(--dn)}
+.bar2 .nowt{position:absolute;bottom:16px;transform:translateX(-50%);padding:2px 8px;border-radius:10px;font-size:12px;font-weight:750;line-height:1.35;
+white-space:nowrap;font-variant-numeric:tabular-nums;background:currentColor;z-index:3}.bar2 .nowt span{color:#fff}
 .tl .lbl{display:flex;justify-content:space-between;gap:8px;margin-top:6px;font-size:12px;color:var(--mut);font-variant-numeric:tabular-nums;white-space:nowrap}
 .tl .lbl .up{color:var(--up)}.tl .lbl .dn{color:var(--dn)}.tl .lbl .bd{padding:1px 6px;font-size:10.5px;margin-right:4px;color:var(--up)}
 .tl .legend{font-size:12px;color:var(--mut);line-height:1.5;padding:10px 0 12px;border-top:1px solid var(--line)}
@@ -1167,13 +1170,15 @@ def plan_bar(stop: float, tgt: float, base: float, cur: float, money) -> str:
     at = lambda x: max(0.0, min(100.0, (x - stop) / span * 100))   # noqa: E731
     b, c = (0.0 if lock else at(base)), at(cur)
     out = "" if stop <= cur <= tgt else (" · <b class=dn>손절가 아래</b>" if cur < stop else " · <b class=up>목표가 넘음</b>")
+    k = "up" if cur >= base else "dn"                  # 지금 가격 표시: 이익이면 빨강, 손실이면 파랑 (12/9 사용자: 검정 점은 잘 안 보임)
     return (f"<div class=plan2><div class=bar2><span class=zl style='width:{b:.1f}%'></span>"
             f"<span class=zg style='left:{b:.1f}%;width:{100 - b:.1f}%'></span>"
-            + ("" if lock else f"<u style='left:{b:.1f}%'></u>") + f"<i style='left:{c:.1f}%'></i></div>"
+            + ("" if lock else f"<u style='left:{b:.1f}%'></u>") + f"<i class={k} style='left:{c:.1f}%'></i>"
+            f"<b class='nowt {k}' style='left:clamp(70px,{c:.1f}%,calc(100% - 70px))'><span>지금 {money(cur)} {(cur / base - 1) * 100:+.1f}%</span></b></div>"
             f"<div class=lbl><span class={'up' if lock else 'dn'}><span class='bd buy'>AI</span>"
             f"{'익절선' if lock else '손절'} {money(stop)} ({(stop / base - 1) * 100:+.1f}%)</span>"
             f"<span class=up>목표 {money(tgt)} ({(tgt / base - 1) * 100:+.1f}%)</span></div>"
-            f"<div class=lbl2>● 지금 · {'익절선' if lock else '손절'}까지 {(stop / cur - 1) * 100:+.1f}% · 목표까지 {(tgt / cur - 1) * 100:+.1f}%"
+            f"<div class=lbl2>{'익절선' if lock else '손절'}까지 {(stop / cur - 1) * 100:+.1f}% · 목표까지 {(tgt / cur - 1) * 100:+.1f}%"
             + ("" if lock else " · │ 산 값") + out + "</div></div>")
 
 
