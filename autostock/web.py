@@ -844,7 +844,7 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
     if sells:
         items = "".join(f"<div class=it>{_logo(t['symbol'])}<div class=nm><div class=n>{e(t['symbol'])} "
                         f"<span class='bd {FIRST.get(t['why'], ('', ''))[0]}'>{FIRST.get(t['why'], ('', e(t['why'])))[1]}</span></div>"
-                        f"<div class=s>{e(t['ts'][5:10].replace('-', '/'))} · ${t['entry']:.2f} → ${t['price']:.2f}</div></div>"
+                        f"<div class=s>{sold_when(t)} · ${t['entry']:.2f} → ${t['price']:.2f}</div></div>"
                         f"<div class=r><div class='v {cls(t['pnl_pct'])}'>{won((t['price'] - t['entry']) * t['qty'] * fx)}</div>"
                         f"<div class='s {cls(t['pnl_pct'])}'>{t['pnl_pct']:+.1f}%</div></div></div>"
                         for t in sells[::-1])
@@ -1102,7 +1102,7 @@ def render_kr(cfg, lc, view: str) -> str:
             sells = []
         if sells:
             items = "".join(f"<div class=it><div class=nm><div class=n>{e(t['symbol'])} <span class=bd>{e(t.get('why', ''))}</span></div>"
-                            f"<div class=s>{e(t['ts'][5:10].replace('-', '/'))} · {w(t['entry'])} → {w(t['price'])}</div></div>"
+                            f"<div class=s>{sold_when(t)} · {w(t['entry'])} → {w(t['price'])}</div></div>"
                             f"<div class=r><div class='v {cls(t['pnl_pct'])}'>{sg((t['price'] - t['entry']) * t['qty'])}</div>"
                             f"<div class='s {cls(t['pnl_pct'])}'>{t['pnl_pct']:+.1f}%</div></div></div>" for t in sells[::-1][:10])
             out.append(f"<h2>국내 지난 매매</h2><section class='card tl'>{items}</section>")
@@ -1168,6 +1168,22 @@ def _meter(c: float, base: float) -> str:
     col = "var(--up)" if c >= base else "var(--mut)"
     return (f"<div class=mt><i style='width:{min(max(c, 0), 1) * 100:.0f}%;background:{col}'></i>"
             f"<u style='left:{base * 100:.0f}%'></u></div>")
+
+
+def sold_when(t: dict) -> str:
+    """지난 매매 한 줄의 시각 (12/10 사용자: 판 시각을 시·분까지). 한국시간 '판 12/10 05:32', 산 시각이 있으면 보유 기간도."""
+    try:
+        sold = datetime.fromisoformat(t["ts"]).astimezone(KST)
+    except (KeyError, ValueError):
+        return html.escape(str(t.get("ts", ""))[5:16].replace("-", "/").replace("T", " "))
+    out = f"판 {sold:%m/%d %H:%M}"
+    try:
+        held = sold - datetime.fromisoformat(t["entry_ts"]).astimezone(KST)
+        h = held.total_seconds() / 3600
+        out += f" · {h * 60:.0f}분 보유" if h < 1 else f" · {h:.0f}시간 보유" if h < 48 else f" · {h / 24:.0f}일 보유"
+    except (KeyError, ValueError, TypeError):
+        pass
+    return out
 
 
 def order_bar(buy: float, cur: float | None, stop: float | None, tgt: float | None, money, err: str = "") -> str:

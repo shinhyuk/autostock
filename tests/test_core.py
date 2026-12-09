@@ -2967,3 +2967,12 @@ def test_full_book_order_shows_reason(tmp_path):
     live.s["checked"] = 0
     live.step(now + timedelta(minutes=1), q)
     assert calls == [("buy", "EROC")]
+
+
+def test_sold_when_shows_time():
+    from autostock import web
+    t = {"ts": datetime(2026, 12, 9, 15, 32, tzinfo=ET).isoformat(), "entry_ts": datetime(2026, 12, 9, 9, 40, tzinfo=ET).isoformat()}
+    assert web.sold_when(t) == "판 12/10 05:32 · 6시간 보유"                          # 한국시간
+    assert web.sold_when({"ts": t["ts"]}) == "판 12/10 05:32"
+    t["entry_ts"] = datetime(2026, 12, 9, 15, 0, tzinfo=ET).isoformat()
+    assert web.sold_when(t).endswith("32분 보유")
