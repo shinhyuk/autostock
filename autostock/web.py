@@ -692,14 +692,16 @@ details.more>summary{list-style:none;cursor:pointer;font-size:13px;color:var(--m
 .tl .hr{border-top:1px solid var(--line);padding:13px 0}.tl .hr:first-child{border-top:0}.tl .hr .it{border:0;padding:0}
 .tl .px2{margin:6px 0 0 52px;font-size:13px;color:var(--mut);font-variant-numeric:tabular-nums}.tl .px2 b{color:var(--fg);font-weight:650}.tl .px2 b.up{color:var(--up)}.tl .px2 b.dn{color:var(--dn)}
 .plan2{padding-top:24px}.tl .plan2{margin:10px 0 0 52px}.bar2{position:relative;height:8px;border-radius:4px;background:var(--track)}
-.bar2 .zl,.bar2 .zg{position:absolute;top:0;height:8px}.bar2 .zl{left:0;border-radius:3px 0 0 3px;background:color-mix(in srgb,var(--dn) 28%,transparent)}
-.bar2 .zg{border-radius:0 3px 3px 0;background:color-mix(in srgb,var(--up) 28%,transparent)}
+.bar2 .zl,.bar2 .zg{position:absolute;top:0;height:8px}.bar2 .zl{left:0;border-radius:4px 0 0 4px;background:color-mix(in srgb,var(--dn) 20%,transparent)}
+.bar2 .zg{border-radius:0 4px 4px 0;background:color-mix(in srgb,var(--up) 20%,transparent)}
 .lbl2{font-size:11.5px;color:var(--mut);margin-top:3px;font-variant-numeric:tabular-nums}.lbl2 .up{color:var(--up)}.lbl2 .dn{color:var(--dn)}
 .bar2 u{position:absolute;top:-4px;width:2px;height:16px;margin-left:-1px;background:var(--mut);text-decoration:none}
-.bar2 i{position:absolute;top:-6px;width:20px;height:20px;margin-left:-10px;border-radius:50%;background:currentColor;border:3px solid var(--card);box-shadow:0 0 0 2px currentColor,0 1px 5px rgba(0,0,0,.3);z-index:2}
+.bar2 i{position:absolute;top:-6px;width:20px;height:20px;margin-left:-10px;border-radius:50%;background:color-mix(in srgb,currentColor 50%,#fff);
+border:3px solid var(--card);box-shadow:0 0 0 1.5px color-mix(in srgb,currentColor 55%,transparent),0 2px 6px color-mix(in srgb,currentColor 25%,transparent);z-index:2}
 .bar2 i.up,.bar2 .nowt.up{color:var(--up)}.bar2 i.dn,.bar2 .nowt.dn{color:var(--dn)}
 .bar2 .nowt{position:absolute;bottom:16px;transform:translateX(-50%);padding:2px 8px;border-radius:10px;font-size:12px;font-weight:750;line-height:1.35;
-white-space:nowrap;font-variant-numeric:tabular-nums;background:currentColor;z-index:3}.bar2 .nowt span{color:#fff}
+white-space:nowrap;font-variant-numeric:tabular-nums;background:color-mix(in srgb,currentColor 13%,var(--card));
+border:1px solid color-mix(in srgb,currentColor 28%,transparent);box-shadow:0 1px 4px color-mix(in srgb,currentColor 14%,transparent);z-index:3}
 .tl .lbl{display:flex;justify-content:space-between;gap:8px;margin-top:6px;font-size:12px;color:var(--mut);font-variant-numeric:tabular-nums;white-space:nowrap}
 .tl .lbl .up{color:var(--up)}.tl .lbl .dn{color:var(--dn)}.tl .lbl .bd{padding:1px 6px;font-size:10.5px;margin-right:4px;color:var(--up)}
 .tl .legend{font-size:12px;color:var(--mut);line-height:1.5;padding:10px 0 12px;border-top:1px solid var(--line)}
@@ -1174,7 +1176,7 @@ def plan_bar(stop: float, tgt: float, base: float, cur: float, money) -> str:
     return (f"<div class=plan2><div class=bar2><span class=zl style='width:{b:.1f}%'></span>"
             f"<span class=zg style='left:{b:.1f}%;width:{100 - b:.1f}%'></span>"
             + ("" if lock else f"<u style='left:{b:.1f}%'></u>") + f"<i class={k} style='left:{c:.1f}%'></i>"
-            f"<b class='nowt {k}' style='left:clamp(70px,{c:.1f}%,calc(100% - 70px))'><span>지금 {money(cur)} {(cur / base - 1) * 100:+.1f}%</span></b></div>"
+            f"<b class='nowt {k}' style='left:clamp(58px,{c:.1f}%,calc(100% - 58px))'><span>{money(cur)} · {(cur / base - 1) * 100:+.1f}%</span></b></div>"
             f"<div class=lbl><span class={'up' if lock else 'dn'}><span class='bd buy'>AI</span>"
             f"{'익절선' if lock else '손절'} {money(stop)} ({(stop / base - 1) * 100:+.1f}%)</span>"
             f"<span class=up>목표 {money(tgt)} ({(tgt / base - 1) * 100:+.1f}%)</span></div>"
