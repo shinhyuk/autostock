@@ -888,9 +888,45 @@ def due(now_et: datetime, last_run: str) -> str:
     for h, m in RUN_AT_ET:
         t = now_et.replace(hour=h, minute=m, second=0, microsecond=0)
         key = f"{t:%Y-%m-%d %H:%M}"
-        if t <= now_et < t + timedelta(minutes=50) and key > last_run:
+        # 12/9: 서버 재시작(자동 업데이트)으로 장전 판단이 죽었는데 다시 안 돌았음 → 정규장 끝날 때까지는 따라잡아 돌린다
+        if t <= now_et < datetime.combine(now_et.date(), market_hours.close_time(now_et.date()), now_et.tzinfo) and key > last_run:
             return key
     return ""
+
+
+RUN_TRIES = 3
+
+
+def run_left(folder: str, last_run: str, now: datetime, tz) -> str:
+    """last_run 회차가 오늘 것인데 결과(picks.jsonl 의 장전 판단 기록)가 없으면 '' (도중에 꺼진 회차 → 다시 돌게)."""
+    if not last_run or last_run[:10] != now.astimezone(tz).date().isoformat():
+        return last_run
+    t0 = datetime.strptime(last_run, "%Y-%m-%d %H:%M").replace(tzinfo=tz)
+    try:
+        with open(os.path.join(folder, "picks.jsonl"), encoding="utf-8") as f:
+            for line in f.readlines()[-200:]:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if not str(r.get("note", "")).startswith("[속보]") and datetime.fromisoformat(r["ts"]) >= t0:
+                    return last_run
+    except FileNotFoundError:
+        pass
+    return ""
+
+
+def claim_run(s: dict, key: str) -> bool:
+    """회차를 시작해도 되는지 (도중에 서버가 꺼지면 다음에 다시, 같은 회차는 최대 RUN_TRIES 번까지). 시작 표시를 남긴다.
+    끝난 회차는 finish_run 으로 last_run 에 적는다 — 전에는 시작할 때 적어서, 도중에 꺼지면 그날 판단이 아예 없었다."""
+    if not key:
+        return False
+    tr = s.get("run_try") or {}
+    n = tr.get("n", 0) if tr.get("key") == key else 0
+    if n >= RUN_TRIES:
+        return False
+    s["run_try"] = {"key": key, "n": n + 1, "ts": time.time()}
+    return True
 
 
 # ── 장기 추천: 1~5년 뒤 대장주가 될 만한 종목 (하루 한 번, 추천만, 1·3·6·12개월 성적 기록) ──
@@ -1247,11 +1283,11 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
             api = bool(os.environ.get("ANTHROPIC_API_KEY"))
             with LOCK:
                 book = Book(folder, cfg.usdkrw)
-                key = due(now, book.s.get("last_run", "")) if api else ""
+                key = due(now, run_left(folder, book.s.get("last_run", ""), now, market_hours.ET)) if api else ""
+                if not claim_run(book.s, key):
+                    key = ""
                 lk = ""                                   # 12/9 점검: 장기(1~5년) 추천은 화면에서도 뺐고 매매에 안 쓰므로 Claude 호출 안 함
                 do_track = time.time() - book.s.get("tracked", 0) > 3600
-                if key:
-                    book.s["last_run"] = key
                 if lk:
                     book.s["last_long"] = lk
                 if do_track:
@@ -1294,6 +1330,9 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                 except Exception as e:
                     log.warning("AI 발굴 실패: %s", e)
                     _log(folder, "picks.jsonl", {"ts": now.isoformat(), "error": f"{type(e).__name__}: {e}"[:200], "picks": []})
+                with LOCK:                                    # 끝까지 돌았을 때만 '이 회차 끝' (도중에 꺼지면 다시 돌게)
+                    b_ = Book(folder, cfg.usdkrw)
+                    b_.s["last_run"] = key; b_.save()
             if lk:
                 try:
                     lp, usage = ask_claude(cfg.model, long_context(folder), system=LONG_SYSTEM, fmt=LongPicks, max_uses=10)

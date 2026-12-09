@@ -2905,3 +2905,24 @@ def test_kr_nextrade_after_hours(tmp_path):
     n = len(calls)
     kr.step_now(live, datetime(2026, 12, 9, 21, 0, tzinfo=K), broker=B())                  # 20시 이후엔 아무것도 안 함
     assert len(calls) == n
+
+
+def test_preopen_run_survives_restart(tmp_path):
+    """12/9: 22:30 장전 판단 도중 자동 업데이트로 서버가 재시작 → 시작할 때 '끝'으로 적어서 그날 판단이 없었음."""
+    from autostock import discover as dc, discover_kr as kr
+    now = datetime(2026, 12, 9, 9, 40, tzinfo=ET)                                   # 정규장 (8:30 회차 놓친 뒤)
+    assert dc.due(now, "") == "2026-12-09 08:30"                                     # 장 끝날 때까지 따라잡음
+    assert dc.due(datetime(2026, 12, 9, 16, 5, tzinfo=ET), "") == ""
+    # 시작만 하고 결과가 없는 회차 → 다시
+    assert dc.run_left(str(tmp_path), "2026-12-09 08:30", now, ET) == ""
+    (tmp_path / "picks.jsonl").write_text(json.dumps({"ts": datetime(2026, 12, 9, 8, 40, tzinfo=ET).isoformat(), "note": "[속보] x"}) + "\n")
+    assert dc.run_left(str(tmp_path), "2026-12-09 08:30", now, ET) == ""          # 속보 기록은 장전 판단이 아님
+    with open(tmp_path / "picks.jsonl", "a") as f:
+        f.write(json.dumps({"ts": datetime(2026, 12, 9, 8, 41, tzinfo=ET).isoformat(), "note": "시장 요약"}) + "\n")
+    assert dc.run_left(str(tmp_path), "2026-12-09 08:30", now, ET) == "2026-12-09 08:30"
+    assert dc.run_left(str(tmp_path), "2026-12-08 08:30", now, ET) == "2026-12-08 08:30"   # 지난 회차는 그대로
+    # 같은 회차는 3번까지만 시도 (계속 꺼지면 Claude 비용이 새지 않게)
+    s = {}
+    assert [dc.claim_run(s, "k") for _ in range(4)] == [True, True, True, False] and dc.claim_run(s, "k2")
+    assert kr.due(datetime(2026, 12, 9, 13, 0, tzinfo=kr.KST), "") == "2026-12-09 08:00"
+    assert kr.due(datetime(2026, 12, 9, 15, 25, tzinfo=kr.KST), "") == ""

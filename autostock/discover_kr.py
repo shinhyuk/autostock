@@ -163,8 +163,8 @@ def due(now: datetime, last_run: str) -> str:
     for h, m in RUN_AT_KST:
         t = now.replace(hour=h, minute=m, second=0, microsecond=0)
         key = f"{t:%Y-%m-%d %H:%M}"
-        if t <= now < t + timedelta(minutes=50) and key > last_run:
-            return key
+        if t <= now < now.replace(hour=CLOSE_T[0], minute=CLOSE_T[1], second=0, microsecond=0) and key > last_run:
+            return key                                    # 도중에 서버가 꺼졌으면 장 끝날 때까지 따라잡아 돌림
     return ""
 
 
@@ -278,10 +278,11 @@ def loop(cfg_fn, stop: threading.Event, every: float = 60, live_cfg_fn=None) -> 
             api = bool(os.environ.get("ANTHROPIC_API_KEY"))
             with us.LOCK:
                 book = paper_book(cfg)
-                key = due(now, book.s.get("last_run", "")) if api else ""
-                if key:
-                    book.s["last_run"] = key
+                key = due(now, us.run_left(book.dir, book.s.get("last_run", ""), now, KST)) if api else ""
+                if us.claim_run(book.s, key):
                     book.save()
+                else:
+                    key = ""
                 ctx = context(book)
             if key:
                 folder = book.dir
@@ -317,6 +318,9 @@ def loop(cfg_fn, stop: threading.Event, every: float = 60, live_cfg_fn=None) -> 
                                     us.apply_preopen(lv2, calls, now, tz=KST)
                 except Exception as e:
                     log.warning("국내 장전 점검 실패: %s", e)
+                with us.LOCK:                                 # 끝까지 돌았을 때만 '이 회차 끝'
+                    b_ = paper_book(cfg)
+                    b_.s["last_run"] = key; b_.save()
             sess = session(now)
             opened = sess == "regular" and market_open_today(now)
             if opened:
