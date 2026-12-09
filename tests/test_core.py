@@ -2926,3 +2926,15 @@ def test_preopen_run_survives_restart(tmp_path):
     assert [dc.claim_run(s, "k") for _ in range(4)] == [True, True, True, False] and dc.claim_run(s, "k2")
     assert kr.due(datetime(2026, 12, 9, 13, 0, tzinfo=kr.KST), "") == "2026-12-09 08:00"
     assert kr.due(datetime(2026, 12, 9, 15, 25, tzinfo=kr.KST), "") == ""
+
+
+def test_order_bar_shows_current_price():
+    """12/9 사용자: 주문 중 종목에 매수가만 있고 지금가가 없음 → 막대로 지금가·매수가까지 거리."""
+    from autostock import web
+    usd = lambda v: f"${v:,.2f}"
+    h = web.order_bar(21.29, 22.10, 18.5, 27.0, usd)
+    assert "$22.10 · 매수가 +3.8%" in h and "3.7% 더 내려오면 삼" in h and "class=wt" in h and "손절 $18.50" in h
+    h = web.order_bar(25.63, 25.40, 23.1, 30.7, usd)
+    assert "살 구간" in h and "class=ok" in h
+    assert "다음 점검" in web.order_bar(468.65, None, 430, 520, usd)
+    assert "$10.00" in web.order_bar(10, 10, None, None, usd)                      # 손절·목표 없어도 됨

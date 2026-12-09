@@ -698,7 +698,8 @@ details.more>summary{list-style:none;cursor:pointer;font-size:13px;color:var(--m
 .bar2 u{position:absolute;top:-4px;width:2px;height:16px;margin-left:-1px;background:var(--mut);text-decoration:none}
 .bar2 i{position:absolute;top:-6px;width:20px;height:20px;margin-left:-10px;border-radius:50%;background:color-mix(in srgb,currentColor 50%,#fff);
 border:3px solid var(--card);box-shadow:0 0 0 1.5px color-mix(in srgb,currentColor 55%,transparent),0 2px 6px color-mix(in srgb,currentColor 25%,transparent);z-index:2}
-.bar2 i.up,.bar2 .nowt.up{color:var(--up)}.bar2 i.dn,.bar2 .nowt.dn{color:var(--dn)}
+.bar2 i.up,.bar2 .nowt.up{color:var(--up)}.bar2 i.dn,.bar2 .nowt.dn{color:var(--dn)}.bar2 i.ok,.bar2 .nowt.ok{color:var(--ok)}.bar2 i.wt,.bar2 .nowt.wt{color:var(--warn)}
+.bar2 .zb{position:absolute;top:0;height:8px;left:0;border-radius:4px 0 0 4px;background:color-mix(in srgb,var(--ok) 24%,transparent)}
 .bar2 .nowt{position:absolute;bottom:16px;transform:translateX(-50%);padding:2px 8px;border-radius:10px;font-size:12px;font-weight:750;line-height:1.35;
 white-space:nowrap;font-variant-numeric:tabular-nums;background:color-mix(in srgb,currentColor 13%,var(--card));
 border:1px solid color-mix(in srgb,currentColor 28%,transparent);box-shadow:0 1px 4px color-mix(in srgb,currentColor 14%,transparent);z-index:3}
@@ -825,10 +826,12 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
     liq = [] if discover.liquidate_state(lc).get("done") == getattr(lc, "liquidate_id", "") else \
         [held_now[x] for x in discover.liquidate_syms(lc) if x in held_now]
     if st["orders"] or unsure or liq:
-        items = "".join(f"<div class=it>{_logo(o['symbol'])}<div class=nm><div class=n>{e(o['symbol'])}</div>"
+        items = "".join(f"<div class=hr><div class=it>{_logo(o['symbol'])}<div class=nm><div class=n>{e(o['symbol'])}</div>"
                         + (f"<div class=s style='color:var(--warn)'>{e(o['err'])}</div>" if o.get("err") else
                            f"<div class=s>{e(o.get('theme', ''))}</div>")
-                        + f"</div><div class=r><span class='bd wait'>${o['buy_below']:.2f} 이하</span></div></div>" for o in st["orders"])
+                        + f"</div><div class=r><span class='bd wait'>${o['buy_below']:.2f} 이하</span></div></div>"
+                        + order_bar(o["buy_below"], prices.get(o["symbol"]), o.get("stop"), o.get("target"), usd) + "</div>"
+                        for o in st["orders"])
         items += "".join(f"<div class=it>{_logo(x['symbol'])}<div class=nm><div class=n>{e(x['symbol'])}</div>"
                          f"<div class=s>{x['qty']}주 · 체결되면 AI가 관리</div></div>"
                          f"<div class=r><span class='bd wait'>체결 확인 중</span></div></div>" for x in unsure)
@@ -1085,9 +1088,12 @@ def render_kr(cfg, lc, view: str) -> str:
         out.append(f"<h2>국내 주식 {len(rows)}{when}</h2><section class='card tl'>"
                    + ("".join(rows) or "<div class=it><span class=s>없음 · 장중(09:00~15:20)에 AI가 사고팔아요</span></div>") + "</section>")
         if st["orders"]:
-            items = "".join(f"<div class=it><div class=nm><div class=n>{e(o['symbol'])}</div>"
+            items = "".join(f"<div class=hr><div class=it><div class=nm><div class=n>{e(o['symbol'])}</div>"
                             + (f"<div class=s style='color:var(--warn)'>{e(o['err'])}</div>" if o.get("err") else f"<div class=s>{e(o.get('theme', ''))}</div>")
-                            + f"</div><div class=r><span class='bd wait'>{w(o['buy_below'])} 이하</span></div></div>" for o in st["orders"])
+                            + f"</div><div class=r><span class='bd wait'>{w(o['buy_below'])} 이하</span></div></div>"
+                            + order_bar(o["buy_below"], prices.get(o["symbol"]), o.get("stop"), o.get("target"), w).replace(
+                                "class=plan2", "class=plan2 style='margin-left:0'", 1) + "</div>"
+                            for o in st["orders"])
             out.append(f"<h2>국내 주문 중</h2><section class='card tl'>{items}</section>")
         try:
             with open(lb.p("trades.jsonl"), encoding="utf-8") as f:
@@ -1162,6 +1168,27 @@ def _meter(c: float, base: float) -> str:
     col = "var(--up)" if c >= base else "var(--mut)"
     return (f"<div class=mt><i style='width:{min(max(c, 0), 1) * 100:.0f}%;background:{col}'></i>"
             f"<u style='left:{base * 100:.0f}%'></u></div>")
+
+
+def order_bar(buy: float, cur: float | None, stop: float | None, tgt: float | None, money) -> str:
+    """매수 대기 종목 막대 (12/9 사용자: 매수가만 있고 지금가가 없음). 왼쪽 손절 ~ 오른쪽 목표, 초록 구간 = 매수가 이하(살 구간),
+    세로 눈금 = 매수가, 점·말풍선 = 지금 가격 (살 구간이면 초록, 아직 위면 주황)."""
+    if not cur:
+        return "<div class=plan2 style='padding-top:4px'><div class=lbl2>지금 가격은 다음 점검(장 시간 1분마다) 때 표시</div></div>"
+    lo = min(x for x in (stop, cur, buy) if x)
+    hi = max(x for x in (tgt, cur, buy) if x)
+    span = (hi - lo) or 1e-9
+    at = lambda x: max(0.0, min(100.0, (x - lo) / span * 100))   # noqa: E731
+    b, c = at(buy), at(cur)
+    gap = (buy / cur - 1) * 100
+    ok = cur <= buy * 1.01
+    k = "ok" if ok else "wt"
+    note = "살 구간 — 다음 점검(1분 안)에 주문" if ok else f"{-gap:.1f}% 더 내려오면 삼"
+    return (f"<div class=plan2><div class=bar2><span class=zb style='width:{b:.1f}%'></span>"
+            f"<u style='left:{b:.1f}%'></u><i class={k} style='left:{c:.1f}%'></i>"
+            f"<b class='nowt {k}' style='left:clamp(58px,{c:.1f}%,calc(100% - 58px))'><span>{money(cur)} · 매수가 {(cur / buy - 1) * 100:+.1f}%</span></b></div>"
+            + (f"<div class=lbl><span class=dn>손절 {money(stop)}</span><span class=up>목표 {money(tgt)}</span></div>" if stop and tgt else "")
+            + f"<div class=lbl2>{note} · │ 매수가 {money(buy)}</div></div>")
 
 
 def plan_bar(stop: float, tgt: float, base: float, cur: float, money) -> str:
