@@ -135,8 +135,10 @@ def due(now: datetime, last_run: str) -> str:
 def context(book: us.Book) -> str:
     held = ", ".join(book.s["positions"]) or "없음"
     wait = ", ".join(o["symbol"] for o in book.s["orders"]) or "없음"
-    return (f"오늘(한국) {datetime.now(KST):%Y-%m-%d %H:%M}. 지금 보유: {held}. 매수 대기: {wait}.\n"
-            "웹 검색으로 최근 뉴스·공시를 확인하고 조건에 맞는 국내 후보를 골라 주세요.")
+    now = datetime.now(KST)
+    return (f"오늘(한국) {now:%Y-%m-%d %H:%M}. 지금 보유: {held}. 매수 대기: {wait}.\n"
+            + us.market_brief(book.dir, now, KST) +
+            "위 제목·급등락주에서 먼저 후보를 찾고, 웹 검색은 그 근거(뉴스·공시)를 확인하는 데 쓰세요.")
 
 
 def normalize(picks: KRPicks) -> KRPicks:

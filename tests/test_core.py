@@ -2763,3 +2763,37 @@ def test_decision_section_only_real_holdings(tmp_path):
         {"ts": ts, "kind": "sell", "symbol": "RKLB", "why": "계좌에 없음"})) + "\n")
     h = web.decision_section("미국", str(fd), str(ld), True, lambda v: f"${v}", None, now, ET_, .5)
     assert "AAA" in h and "오늘 따로 판단 없음" in h and "GONE" not in h and "RKLB" not in h      # 판 종목은 안 보임
+
+
+def test_market_brief_gives_fresh_heads_and_movers(tmp_path):
+    """12/9: 웹 검색이 옛날 기사만 줘서 후보 0개 → 속보 감시가 모은 최근 제목·급등락주를 장전 추천에 같이 넘김."""
+    from autostock import discover
+    from autostock.market_hours import ET as ET_
+    now = datetime(2026, 12, 9, 8, 30, tzinfo=ET_)
+    t = now.timestamp()
+    (tmp_path / "news_state.json").write_text(json.dumps({
+        "recent": [{"ts": t - 3 * 86400, "p": "old", "t": "OLD NEWS"}, {"ts": t - 3600, "p": "Reuters", "t": "ACME wins contract"}],
+        "movers": [{"symbol": "ACME", "pct": 12.3, "price": 5, "name": "Acme"}]}), encoding="utf-8")
+    s = discover.market_brief(str(tmp_path), now, ET_)
+    assert "ACME wins contract" in s and "OLD NEWS" not in s and "Acme(ACME) +12.3%" in s and "December 2026" in s
+    b = discover.Book(str(tmp_path))
+    assert "ACME wins contract" in b.context()
+    assert "December 2026" in discover.market_brief(str(tmp_path / "none"), now, ET_)     # 소식이 없어도 날짜 안내는 함
+
+
+def test_decision_section_bought_after_run_and_review_fail(tmp_path):
+    from autostock import web
+    from autostock.market_hours import ET as ET_
+    now = datetime(2026, 12, 9, 6, 0, tzinfo=ET_)
+    fd, ld = tmp_path / "d", tmp_path / "l"
+    fd.mkdir(); ld.mkdir()
+    run = (now - timedelta(hours=20)).isoformat()
+    (fd / "picks.jsonl").write_text(json.dumps({"ts": run, "note": "x", "picks": []}) + "\n")
+    pos = lambda ts: {"qty": 1, "entry": 10, "stop": 9, "target": 12, "ts": ts}
+    (ld / "state.json").write_text(json.dumps({"positions": {"NEW": pos((now - timedelta(hours=10)).isoformat()),
+                                                             "BAD": pos((now - timedelta(days=3)).isoformat())}, "orders": []}))
+    (ld / "trades.jsonl").write_text(json.dumps({"ts": run, "kind": "review_fail", "symbol": "BAD", "err": "장전 점검 Timeout"}) + "\n")
+    nxt = datetime(2026, 12, 9, 22, 30)
+    h = web.decision_section("미국", str(fd), str(ld), True, lambda v: f"${v}", nxt, now, ET_, .5)
+    assert "장전 판단 뒤에 삼 · 다음 점검 12/09 22:30" in h and "장전 점검 실패" in h and "Timeout" in h
+    assert "<div class=v>0</div></div></section>" in h            # 점검 실패는 '팔기로 함' 에 안 셈

@@ -179,6 +179,24 @@ def check(p: Pick, quote_fn=chart, market: str = "us") -> tuple[bool, str, float
     return True, "", last, ""
 
 
+# ── 장전 추천에 넘길 최신 소식 ───────────────────────────────
+def market_brief(folder: str, now: datetime, tz, hours: float = 48, n: int = 60) -> str:
+    """12/9: 웹 검색이 1월 옛날 기사만 줘서 후보 0개 → 속보 감시가 모은 최근 제목과 오늘 급등락주를 같이 넘기고,
+    검색할 때 날짜를 넣으라고 알려 준다."""
+    st = news_state(folder)
+    cut = now.timestamp() - hours * 3600
+    rec = [r for r in st.get("recent") or [] if (r.get("ts") or 0) >= cut][-n:]
+    mv = sorted(st.get("movers") or [], key=lambda m: -abs(m.get("pct") or 0))[:20]
+    out = [f"웹 검색어에는 날짜를 넣으세요 (예: '{now:%B %Y}', '{now:%Y년 %m월}'). {now:%Y-%m-%d} 기준 2주보다 오래된 기사는 근거로 쓰지 마세요."]
+    if mv:
+        out.append("오늘(최근 조회) 크게 움직인 종목: " + ", ".join(
+            f"{m.get('name') or m['symbol']}({m['symbol']}) {m['pct']:+.1f}%" for m in mv))
+    if rec:
+        out.append(f"서버가 최근 {hours:.0f}시간 모은 뉴스 제목 {len(rec)}개 (시각, 출처, 제목):")
+        out += [f"- {datetime.fromtimestamp(r['ts'], tz):%m-%d %H:%M} · {r.get('p', '')} · {r['t']}" for r in rec]
+    return "\n".join(out) + "\n"
+
+
 # ── Claude 호출 ────────────────────────────────────────────
 def ask_claude(model: str, context: str, client=None, system: str = SYSTEM, fmt=None, max_uses: int = 8):
     import anthropic
@@ -300,8 +318,10 @@ class Book:
     def context(self) -> str:
         held = ", ".join(self.s["positions"]) or "없음"
         wait = ", ".join(o["symbol"] for o in self.s["orders"]) or "없음"
-        return (f"오늘(미국 동부) {market_hours.now_et():%Y-%m-%d %H:%M}. 지금 보유: {held}. 매수 대기: {wait}.\n"
-                "웹 검색으로 최근 뉴스를 확인하고 조건에 맞는 후보를 골라 주세요.")
+        now = market_hours.now_et()
+        return (f"오늘(미국 동부) {now:%Y-%m-%d %H:%M}. 지금 보유: {held}. 매수 대기: {wait}.\n"
+                + market_brief(self.dir, now, market_hours.ET) +
+                "위 제목·급등락주에서 먼저 후보를 찾고, 웹 검색은 그 근거를 확인하는 데 쓰세요.")
 
     def add_picks(self, picks: Picks, usage: dict, now: datetime, quote_fn=chart) -> list[dict]:
         out = []

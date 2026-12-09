@@ -1210,7 +1210,7 @@ def decision_section(mk: str, folder: str, live_dir: str, live_on: bool, money, 
     evs = [x for x in news if x.get("kind") == "event" and x["ts"] >= day0]
     near = sorted((x for x in news[-3000:] if x.get("kind") == "alert" and x["ts"] >= day0 and x.get("headline") and not x.get("is_event")),
                   key=lambda x: -(x.get("confidence") or 0))[:3]
-    holdd = [t for t in tr if t["ts"] >= day0 and t.get("kind") in ("pre_review", "review", "news_sell")]
+    holdd = [t for t in tr if t["ts"] >= day0 and t.get("kind") in ("pre_review", "review", "news_sell", "review_fail")]
     nst = discover.news_state(folder)
     ds = nst.get("today") or {}
 
@@ -1227,7 +1227,7 @@ def decision_section(mk: str, folder: str, live_dir: str, live_on: bool, money, 
     for t in holdd:
         if t["symbol"] in cur_pos:
             sells[t["symbol"]] = t
-    n_sell = sum(1 for t in sells.values() if t.get("action", "sell_all") != "hold")   # 판 종목은 보유 판단에 안 보임 (지난 매매는 '내 현황')
+    n_sell = sum(1 for t in sells.values() if t.get("kind") != "review_fail" and t.get("action", "sell_all") != "hold")   # 판 종목은 보유 판단에 안 보임 (지난 매매는 '내 현황')
     when = f"{datetime.fromisoformat(last['ts']).astimezone(KST):%m/%d %H:%M} 장전 판단" if last else "장전 판단 아직 없음"
     h = [f"<h2>{mk} · {when}</h2>"]
     h.append(f"<section class='card dsum'><div><div class=k>사기로 함</div><div class=v>{len(buy)}</div></div>"
@@ -1240,7 +1240,7 @@ def decision_section(mk: str, folder: str, live_dir: str, live_on: bool, money, 
     if last and last.get("error"):
         h.append(f"<section class='card note'>장전 판단 실패: {e(last['error'][:160])}</section>")
     elif last and not last.get("picks"):
-        h.append(f"<section class='card note'>AI가 후보를 못 냈습니다 · 메모: {e(str(last.get('note') or '없음')[:200])}</section>")
+        h.append(f"<section class='card note'>AI가 후보를 못 냈습니다 · 메모: {e(str(last.get('note') or '없음')[:600])}</section>")
 
     def card(p, cls_, txt):
         c = float(p.get("confidence") or 0)
@@ -1278,12 +1278,20 @@ def decision_section(mk: str, folder: str, live_dir: str, live_on: bool, money, 
     for s_, pos in cur_pos.items():
         t = sells.get(s_)
         nm = e(s_)
-        if t:
+        if t and t.get("kind") == "review_fail":
+            rows += (f"<div class=it><div class=l><b>{nm}</b> <span class=s>장전 점검 실패 · "
+                     f"{datetime.fromisoformat(t['ts']).astimezone(KST):%H:%M}</span><div class=th2>{e(str(t.get('err') or '')[:160])} — "
+                     f"손절 {money(pos['stop'])} · 목표 {money(pos['target'])} 는 계속 지킴</div></div>"
+                     f"<div class=r><span class=bd>보유</span></div></div>")
+        elif t:
             rows += (f"<div class=it><div class=l><b>{nm}</b> <span class=s>{src.get(t['kind'], '')} · "
                      f"{datetime.fromisoformat(t['ts']).astimezone(KST):%H:%M}</span><div class=th2>{e(str(t.get('reason') or '')[:160])}</div></div>"
                      f"<div class=r><span class='bd {'' if t.get('action') == 'hold' else 'loss'}'>{lab.get(t.get('action', 'sell_all'))}</span></div></div>")
         else:
-            rows += (f"<div class=it><div class=l><b>{nm}</b> <span class=s>오늘 따로 판단 없음</span>"
+            after = bool(last and pos.get("ts") and datetime.fromisoformat(pos["ts"]) > datetime.fromisoformat(last["ts"]))          # 장전 판단 뒤(속보 등)에 산 종목
+            why_ = (f"장전 판단 뒤에 삼 · 다음 점검 {nxt:%m/%d %H:%M}" if after and nxt else
+                    "장전 판단 뒤에 삼" if after else "오늘 따로 판단 없음")
+            rows += (f"<div class=it><div class=l><b>{nm}</b> <span class=s>{why_}</span>"
                      f"<div class=th2>손절 {money(pos['stop'])} · 목표 {money(pos['target'])} 에서 자동으로 지킴</div></div>"
                      f"<div class=r><span class=bd>보유</span></div></div>")
     if rows:
