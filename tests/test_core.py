@@ -2976,3 +2976,53 @@ def test_sold_when_shows_time():
     assert web.sold_when({"ts": t["ts"]}) == "판 12/10 05:32"
     t["entry_ts"] = datetime(2026, 12, 9, 15, 0, tzinfo=ET).isoformat()
     assert web.sold_when(t).endswith("32분 보유")
+
+
+def test_pick_status_prefers_live_order_and_clears_old_limit(tmp_path):
+    """12/11: 한도를 없앴는데 추천 카드에 지난 '한도 8개' 기록이 계속 보이던 것 → 살아 있는 주문 상태가 우선."""
+    from autostock import discover as dc, web
+    since = "2026-12-09T08:30:00-05:00"
+    tr = [{"ts": "2026-12-09T20:00:00-05:00", "kind": "block", "symbol": "ATEN", "why": "보유 종목 수가 한도 8개에 참 (지금 8개) → 자리 나면 삼"}]
+    p = {"symbol": "ATEN", "confidence": .5}
+    assert web._pick_status(p, tr, since, True, .5, set(), {"ATEN": {"symbol": "ATEN"}}) == ("wait", "주문 대기 · 매수가 이하로 오면 삼")
+    assert web._pick_status(p, tr, since, True, .5, set(), {"ATEN": {"err": "주문 가능한 돈 없음"}})[1] == "대기 · 주문 가능한 돈 없음"
+    assert web._pick_status(p, tr, since, True, .5, set(), {})[1].startswith("못 삼 · 보유 종목 수가 한도")   # 주문이 없으면 지난 이유
+    # 장부: 한도가 풀리면 주문의 지난 '한도' 표시를 첫 점검에서 지움 (시세가 없어도)
+    b = dc.Book(str(tmp_path / "b"), 1400, 1_000_000, 0.2, 999)
+    now = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
+    b.s["orders"].append({**_live_order("ATEN", 41.43, now), "err": "보유 종목 수가 한도 8개에 참 (지금 8개) → 자리 나면 삼"})
+    b.step(now, lambda *a, **k: None)
+    assert "err" not in b.s["orders"][0]
+
+
+def test_tiny_cash_skip_is_logged(tmp_path):
+    """1주 값도 안 되는 돈이면 주문이 조용히 지워지던 것 → 이유 기록."""
+    from autostock import discover as dc
+    def trader(side, sym, qty, ref):
+        trader.sent = True
+        return qty, ref
+    trader.account = lambda: {"holdings": [], "open": []}
+    b = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, dc.ALL_CASH_FRAC, 999, trader, rules=True, atr_fn=lambda s_: 0.05,
+                cash_fn=lambda s_, p: 50.0)
+    now = datetime(2026, 12, 10, 10, 0, tzinfo=ET)
+    b.s["orders"].append(_live_order("SNPS", 468.0, now))
+    t = int(now.timestamp())
+    b.step(now, lambda sym, rng="5d", interval="5m", prepost=False: {"meta": {}, "bars": [(t, 467, 467, 467, 467, 1)]})
+    tr = [json.loads(x) for x in open(b.p("trades.jsonl"))]
+    assert any(x["kind"] == "skip" and "1주 값보다 적음" in x["why"] for x in tr) and not b.s["orders"]
+
+
+def test_review_gets_macro_note():
+    from autostock import discover as dc
+    seen = {}
+    class C:
+        class messages:
+            @staticmethod
+            def parse(**k):
+                seen["txt"] = k["messages"][0]["content"]
+                return type("R", (), {"parsed_output": dc.TargetCall(action="hold", reason="x", next_target_pct=10), "stop_reason": "end"})()
+    pos = {"entry": 10, "qty": 1, "target": 12, "stop": 9, "ts": "2026-12-09T10:00:00-05:00"}
+    dc.review_target("m", "AAA", pos, 11, client=C(), quote_fn=lambda *a, **k: None, news_fn=lambda q: [],
+                     system=dc.PREOPEN_SYSTEM, macro="거시: 12/9 FOMC 0.25%p 인상, 내년 2번 더")
+    assert "FOMC 0.25%p 인상" in seen["txt"]
+    assert "FOMC" in dc.SYSTEM and "거시" in dc.SYSTEM

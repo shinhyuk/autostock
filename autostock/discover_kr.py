@@ -49,7 +49,10 @@ SYSTEM = """\
 - 검색은 뉴스·공시 확인에만 쓰세요. 현재가를 찾으려고 검색하지 마세요: 가격(buy_below·stop·target)은 아는 범위에서 대략 적으면
   되고, 서버가 실제 시세로 다시 맞춥니다. 종목코드(6자리)만은 정확해야 합니다.
 - confidence 는 '보유 기간 안에 손절가보다 목표가에 먼저 닿을 확률'. 부풀리지 말 것 (0.5 미만이면 사지 않음)
-- scores 4개(0~10)를 반드시 채우고, confidence 가 그 점수와 맞게: 재료·신선도·근거가 높고 위험이 낮을수록 높게""".replace("{INV}", us.inverse_text(us.INVERSE_KR))
+- scores 4개(0~10)를 반드시 채우고, confidence 가 그 점수와 맞게: 재료·신선도·근거가 높고 위험이 낮을수록 높게
+- 먼저 거시 환경을 확인하세요: 최근 미국 FOMC 결정(금리·점도표), 다음 FOMC·미국 CPI·한국은행 금통위 일정, 원/달러 환율,
+  밤사이 미국 증시(나스닥·반도체). market_note 에 '거시: …' 로 두세 문장 쓰고 반영: 긴축·환율 급등·외국인 매도 국면이면
+  고평가 성장주·적자 소형주 확신도를 낮추고, 시장 전체가 나빠 보이면 인버스 후보를 고려""".replace("{INV}", us.inverse_text(us.INVERSE_KR))
 
 
 class KRPick(BaseModel):
@@ -66,7 +69,7 @@ class KRPick(BaseModel):
 
 
 class KRPicks(BaseModel):
-    market_note: str = Field(description="오늘 국내 시장·테마 한 줄 요약 (한국어)")
+    market_note: str = Field(description="거시(미국 금리·FOMC·환율·밤사이 미국 증시) 판단과 오늘 국내 시장·테마 요약, 2~4문장 (한국어)")
     picks: list[KRPick] = Field(description="후보 5개 (최소 3개)")
 
 
@@ -286,6 +289,7 @@ def loop(cfg_fn, stop: threading.Event, every: float = 60, live_cfg_fn=None) -> 
                 ctx = context(book)
             if key:
                 folder = book.dir
+                note_ = ""
                 try:
                     picks, usage = us.ask_claude(cfg.model, ctx, system=SYSTEM, fmt=KRPicks, max_uses=12)
                     if not picks.picks:                       # 후보 0개면 한 번 더 (검색 적게)
@@ -294,6 +298,7 @@ def loop(cfg_fn, stop: threading.Event, every: float = 60, live_cfg_fn=None) -> 
                         usage = {k: (usage.get(k, 0) + u2.get(k, 0)) if isinstance(u2.get(k), (int, float)) else u2.get(k)
                                  for k in set(usage) | set(u2)}
                     picks = normalize(picks)
+                    note_ = picks.market_note
                     with us.LOCK:
                         rows = paper_book(cfg).add_picks(picks, usage, now, chart)
                         live = live_book(live_cfg_fn) if live_cfg_fn else None
@@ -310,7 +315,7 @@ def loop(cfg_fn, stop: threading.Event, every: float = 60, live_cfg_fn=None) -> 
                     with us.LOCK:
                         live = live_book(live_cfg_fn) if live_cfg_fn else None
                     if live:
-                        calls = us.preopen_calls(live, cfg.model, now, quote_fn=chart, money=money, tz=KST)
+                        calls = us.preopen_calls(live, cfg.model, now, quote_fn=chart, money=money, tz=KST, macro=note_)
                         if calls:
                             with us.LOCK:
                                 lv2 = live_book(live_cfg_fn)

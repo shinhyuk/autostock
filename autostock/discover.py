@@ -104,7 +104,10 @@ SYSTEM = """\
 - 검색은 뉴스·공시 확인에만 쓰세요. 현재가를 찾으려고 검색하지 마세요: 가격(buy_below·stop·target)은 아는 범위에서 대략 적으면
   되고, 서버가 실제 시세로 다시 맞춥니다. 티커만은 정확해야 합니다.
 - confidence 는 '보유 기간 안에 손절가보다 목표가에 먼저 닿을 확률'. 부풀리지 말 것 (0.5 미만이면 사지 않음)
-- scores 4개(0~10)를 반드시 채우고, confidence 가 그 점수와 맞게: 재료·신선도·근거가 높고 위험이 낮을수록 높게""".replace("{INV}", inverse_text(INVERSE_US))
+- scores 4개(0~10)를 반드시 채우고, confidence 가 그 점수와 맞게: 재료·신선도·근거가 높고 위험이 낮을수록 높게
+- 먼저 거시 환경을 확인하세요: 최근 FOMC 결정(금리·점도표·의장 발언), 다음 FOMC·CPI·고용지표 발표일, 미 국채 10년 금리·달러 흐름.
+  market_note 에 '거시: …' 로 두세 문장 쓰고 후보 판단에 반영: 금리 인상·긴축 국면이면 고평가 성장주·적자 소형주는 확신도를 낮추고,
+  큰 발표(FOMC·CPI) 하루 이틀 전이면 그 영향을 thesis 에 적으세요. 시장 전체가 나빠 보이면 인버스 후보를 고려""".replace("{INV}", inverse_text(INVERSE_US))
 
 
 class Scores(BaseModel):
@@ -131,7 +134,7 @@ class Pick(BaseModel):
 
 
 class Picks(BaseModel):
-    market_note: str = Field(description="오늘 시장·테마 한 줄 요약 (한국어)")
+    market_note: str = Field(description="거시(금리·FOMC·물가·달러) 판단과 오늘 시장·테마 요약, 2~4문장 (한국어)")
     picks: list[Pick] = Field(description="후보 정확히 5개 (빈 목록 금지)")
 
 
@@ -512,6 +515,9 @@ class Book:
         for o in gone:                                    # 기한 지난 주문은 사기 전에 먼저 지움 (주말 넘긴 속보 주문을 월요일에 사지 않게)
             self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "expire", "symbol": o["symbol"]})
         self.s["orders"] = [o for o in self.s["orders"] if o not in gone]
+        for o in self.s["orders"]:                        # 12/11: 한도를 올렸는데 지난 '한도' 표시가 남아 있던 것 지움
+            if str(o.get("err") or "").startswith("보유 종목 수가 한도") and len(self.s["positions"]) < self.max_pos:
+                o.pop("err", None)
         syms = {o["symbol"] for o in self.s["orders"]} | set(self.s["positions"])
         if self.s.get("bench") is None:
             d = quote_fn("QQQ", "1d", "5m")
@@ -644,6 +650,9 @@ class Book:
                                     self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "give_up", "symbol": sym})
                             continue
                         rec["res"] = "filled"
+                    if qty < 1 and self.trader:              # 12/11: 1주 값도 안 되는 돈이라 조용히 지워지던 것 → 이유 기록
+                        self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "skip", "symbol": sym,
+                                                  "why": f"쓸 수 있는 돈 {amount:,.0f}이 1주 값보다 적음"})
                     if qty >= 1:
                         self.s["cash"] -= qty * entry
                         pos = {"qty": qty, "entry": entry, "stop": o["stop"], "target": o["target"],
@@ -1092,7 +1101,7 @@ TARGET_SYSTEM = """\
 
 
 def review_target(model: str, sym: str, pos: dict, last: float, client=None, quote_fn=None, news_fn=None,
-                  money=lambda v: f"${v:,.2f}", system: str = "") -> TargetCall:
+                  money=lambda v: f"${v:,.2f}", system: str = "", macro: str = "") -> TargetCall:
     """목표가에 닿은 종목: 최근 뉴스 제목과 가격 흐름을 보고 계속 보유·절반 매도·전부 매도를 정한다 (웹 검색 없이, 몇 초)."""
     import anthropic
     client = client or anthropic.Anthropic(timeout=45.0, max_retries=1)
@@ -1105,7 +1114,8 @@ def review_target(model: str, sym: str, pos: dict, last: float, client=None, quo
            f"{pos['qty']}주\n목표가 {money(pos['target'])} · 지금 손절선 {money(pos['stop'])} · 하루 출렁임(ATR) 약 {money(pos.get('atr') or 0)}\n"
            f"산 이유: {pos.get('thesis') or '(없음)'}\n이전 판단: {json.dumps(pos.get('reviews', [])[-2:], ensure_ascii=False)}\n"
            f"최근 일봉(날짜, 종가, 거래량): {closes}\n최근 뉴스 제목:\n"
-           + ("\n".join(f"- {datetime.fromtimestamp(h['ts'], market_hours.ET):%m-%d %H:%M} · {h['title']}" for h in heads[:15]) or "(없음)"))
+           + ("\n".join(f"- {datetime.fromtimestamp(h['ts'], market_hours.ET):%m-%d %H:%M} · {h['title']}" for h in heads[:15]) or "(없음)")
+           + (f"\n오늘 장전 시장 판단(거시): {macro}" if macro else ""))
     resp = client.messages.parse(model=model, max_tokens=3000, system=system or TARGET_SYSTEM, output_format=TargetCall,
                                  messages=[{"role": "user", "content": txt}])
     if resp.parsed_output is None:
@@ -1118,10 +1128,11 @@ PREOPEN_SYSTEM = """\
 계속 들고 갈지(hold), 절반 팔지(sell_half), 전부 팔지(sell_all) 정하세요.
 - 팔 이유: 악재(실적 쇼크·소송·유상증자·계약 취소·규제), 산 이유가 사라짐, 재료 소진 뒤 추세가 꺾임.
 - 들고 갈 이유: 산 이유가 아직 진행 중이거나 새 호재. 손절선은 따로 지켜지므로 단순한 하루 출렁임만으로 팔지 마세요.
+- '오늘 장전 시장 판단(거시)' 이 있으면 반영: 긴축·금리 급등·큰 발표 직전에 이 종목이 특히 약한 종류(고평가 성장주·적자 소형주)면 절반 매도도 고려.
 - next_target_pct 는 아무 값이나 (쓰지 않음). 모든 설명은 한국어."""
 
 
-def preopen_calls(book: "Book", model: str, now: datetime, quote_fn=None, money=lambda v: f"${v:,.2f}", tz=None) -> dict:
+def preopen_calls(book: "Book", model: str, now: datetime, quote_fn=None, money=lambda v: f"${v:,.2f}", tz=None, macro: str = "") -> dict:
     """장 시작 1시간 전: 보유 종목마다 오늘 계속 들고 갈지·팔지 AI 판단 (잠금 밖에서 호출). {sym: TargetCall 또는 예외 글}"""
     tz = tz or market_hours.ET
     today = now.astimezone(tz).date().isoformat()
@@ -1134,7 +1145,7 @@ def preopen_calls(book: "Book", model: str, now: datetime, quote_fn=None, money=
             continue
         last = book.s.get("prices", {}).get(sym) or pos["entry"]
         try:
-            out[sym] = review_target(model, sym, pos, last, quote_fn=quote_fn, money=money, system=PREOPEN_SYSTEM)
+            out[sym] = review_target(model, sym, pos, last, quote_fn=quote_fn, money=money, system=PREOPEN_SYSTEM, macro=macro)
         except Exception as e:
             out[sym] = f"{type(e).__name__}: {e}"[:120]
     return out
@@ -1330,7 +1341,7 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                             got = buy_now(rows, live, now)
                             log.info("AI 발굴 실매수 대기 등록: %s", ", ".join(got) or "없음")
                     if live:                                  # 보유 종목 점검 (팔지 말지) — AI 호출은 잠금 밖에서
-                        calls = preopen_calls(live, cfg.model, now)
+                        calls = preopen_calls(live, cfg.model, now, macro=picks.market_note)
                         if calls:
                             with LOCK:
                                 lv2 = live_book(live_cfg_fn)

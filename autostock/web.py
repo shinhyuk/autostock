@@ -1228,12 +1228,16 @@ def plan_bar(stop: float, tgt: float, base: float, cur: float, money) -> str:
             + ("" if lock else " · │ 산 값") + out + "</div></div>")
 
 
-def _pick_status(p: dict, tr: list[dict], since: str, live_on: bool, min_conf: float, held: set, waiting: set) -> tuple[str, str]:
+def _pick_status(p: dict, tr: list[dict], since: str, live_on: bool, min_conf: float, held: set, waiting) -> tuple[str, str]:
     """(배지 class, 글) — 이 추천이 실계좌에서 어떻게 됐는지."""
     sym = p["symbol"]
     mine = [t for t in tr if t.get("symbol") == sym and t["ts"] >= since]
     if any(t["kind"] == "buy" for t in mine) or sym in held:
         return "buy", "매수함"
+    if sym in waiting:                                 # 12/11: 지금 주문이 살아 있으면 지난 기록(예: 풀린 한도)이 아니라 지금 상태로
+        o = waiting[sym] if isinstance(waiting, dict) else {}
+        err = str(o.get("err") or "")
+        return ("loss", "대기 · " + err[:40]) if err else ("wait", "주문 대기 · 매수가 이하로 오면 삼")
     bad = next((t for t in mine[::-1] if t["kind"] in ("block", "fail", "skip", "give_up", "expire")), None)
     if bad:
         return "loss", "못 삼 · " + str(bad.get("why") or {"give_up": "3번 실패", "expire": "기한 지남"}.get(bad["kind"], ""))[:40]
@@ -1254,7 +1258,7 @@ def decision_section(mk: str, folder: str, live_dir: str, live_on: bool, money, 
             lst = json.load(f)
     except (FileNotFoundError, ValueError):
         lst = {"positions": {}, "orders": []}
-    held = set(lst.get("positions") or {}); waiting = {o["symbol"] for o in lst.get("orders") or []}
+    held = set(lst.get("positions") or {}); waiting = {o["symbol"]: o for o in lst.get("orders") or []}
     day0 = (now - timedelta(hours=24)).isoformat()
     runs = [r for r in _jl(os.path.join(folder, "picks.jsonl")) if not str(r.get("note", "")).startswith("[속보]")]
     last = runs[-1] if runs else None
@@ -1293,6 +1297,8 @@ def decision_section(mk: str, folder: str, live_dir: str, live_on: bool, money, 
         h.append(f"<section class='card note'>장전 판단 실패: {e(last['error'][:160])}</section>")
     elif last and not last.get("picks"):
         h.append(f"<section class='card note'>AI가 후보를 못 냈습니다 · 메모: {e(str(last.get('note') or '없음')[:600])}</section>")
+    elif last and last.get("note"):                    # 12/11 사용자: 거시(FOMC 등)를 반영한 오늘 계획이 보이게
+        h.append(f"<section class='card note'><b>오늘 시장 판단</b> · {e(str(last['note'])[:600])}</section>")
 
     def card(p, cls_, txt):
         c = float(p.get("confidence") or 0)
