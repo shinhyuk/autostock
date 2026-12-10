@@ -3026,3 +3026,63 @@ def test_review_gets_macro_note():
                      system=dc.PREOPEN_SYSTEM, macro="거시: 12/9 FOMC 0.25%p 인상, 내년 2번 더")
     assert "FOMC 0.25%p 인상" in seen["txt"]
     assert "FOMC" in dc.SYSTEM and "거시" in dc.SYSTEM
+
+
+def _fomc_setup(tmp_path, power=10_000.0, held=None):
+    from autostock import discover as dc
+    sent = []
+    def trader(side, sym, qty, ref):
+        trader.sent = True
+        sent.append((side, sym, qty))
+        return qty, ref
+    trader.account = lambda: {"holdings": [], "open": []}
+    b = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, dc.ALL_CASH_FRAC, 999, trader, rules=True, atr_fn=lambda s_: 0.05,
+                cash_fn=lambda s_, p: power)
+    if held:
+        b.s["positions"][held] = {"qty": 10, "entry": 20.0, "stop": 15.0, "stop0": 15.0, "atr": 0.05, "high": 20.0, "plan": "trail",
+                                  "target": 30.0, "ts": "2027-01-20T10:00:00-05:00", "until": "2027-01-30T10:00:00-05:00"}
+        b.save()
+    return dc, b, sent
+
+
+def test_fomc_all_in_bear_buys_soxs_and_sells_soxl(tmp_path):
+    """FOMC 성명서가 나오면 바로 판단 → 긴축이면 SOXS 에 주문 가능한 돈 전부, 들고 있던 SOXL 은 매도."""
+    dc, b, sent = _fomc_setup(tmp_path, held="SOXL")
+    now = datetime(2027, 1, 27, 14, 0, 5, tzinfo=ET)
+    t = int(now.timestamp())
+    q = lambda sym, rng="5d", interval="5m", prepost=False: {"meta": {}, "bars": [(t, 20, 20, 20, 20, 1)]}
+    items = lambda: [{"title": "Federal Reserve issues FOMC statement", "link": "https://x/monetary20270127a.htm", "ts": now.timestamp()}]
+    call = dc.FomcCall(direction="bear", confidence=0.7, summary="0.25%p 인상", reason="예상보다 매파적")
+    folder = str(tmp_path / "d")
+    r = dc.fomc_step(None, folder, lambda: (None, b), now, items_fn=items, text_fn=lambda u: "The Committee decided to raise",
+                     judge=lambda: (call, {"usd": 0}), quote_fn=q, atr_fn=lambda s_: 0.05)
+    assert r["symbol"] == "SOXS" and r["bought"] == ["SOXS"] and r["sold"] == ["SOXL"]
+    assert ("sell", "SOXL", 10) in sent
+    soxs = [x for x in sent if x[0] == "buy" and x[1] == "SOXS"]
+    assert soxs and soxs[0][2] == int(10_000 * dc.CASH_USE / 20)        # 25%·절반 한도 없이 돈 전부
+    assert dc.hold_days("SOXL") == dc.INV_DAYS == dc.hold_days("SOXS")
+    # 같은 성명서는 다시 판단하지 않음
+    assert dc.fomc_step(None, folder, lambda: (None, b), now, items_fn=items, text_fn=lambda u: "",
+                        judge=lambda: 1 / 0, quote_fn=q) is None
+
+
+def test_fomc_low_confidence_or_unclear_does_not_buy(tmp_path):
+    dc, b, sent = _fomc_setup(tmp_path)
+    now = datetime(2027, 1, 27, 14, 0, 5, tzinfo=ET)
+    items = lambda: [{"title": "Federal Reserve issues FOMC statement", "link": "L1", "ts": now.timestamp()}]
+    call = dc.FomcCall(direction="bull", confidence=0.55, summary="동결", reason="예상대로")
+    r = dc.fomc_step(None, str(tmp_path / "d"), lambda: (None, b), now, items_fn=items, text_fn=lambda u: "",
+                     judge=lambda: (call, {"usd": 0}), quote_fn=lambda *a, **k: None)
+    assert r["bought"] == [] and "60%" in r["skip"]["SOXL"] and not sent and not b.s["orders"]
+    # FOMC 가 아닌 보도자료는 무시
+    other = lambda: [{"title": "Federal Reserve Board announces approval of application", "link": "L2", "ts": now.timestamp()}]
+    assert dc.fomc_step(None, str(tmp_path / "d"), lambda: (None, b), now, items_fn=other, text_fn=lambda u: "", judge=lambda: 1 / 0) is None
+
+
+def test_fomc_window_and_min_conf():
+    from autostock import discover as dc
+    assert dc.fomc_window(datetime(2027, 1, 27, 13, 59, 45, tzinfo=ET))
+    assert dc.fomc_window(datetime(2027, 1, 27, 14, 5, tzinfo=ET))
+    assert not dc.fomc_window(datetime(2027, 1, 27, 14, 30, tzinfo=ET))
+    assert not dc.fomc_window(datetime(2027, 1, 26, 14, 0, tzinfo=ET))
+    assert dc.MIN_CONF == 0.6 and dc.FOMC_MIN_CONF == 0.6

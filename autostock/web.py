@@ -911,6 +911,16 @@ def _tail(path: str, n: int = 400) -> list[dict]:
     return out
 
 
+def fomc_next(now):
+    """다음 FOMC 발표 시각 (한국 시간): 결정일 14:00 ET."""
+    from . import discover
+    for d in sorted(discover.FOMC_DAYS):
+        t = datetime.fromisoformat(d + "T14:00:00").replace(tzinfo=ET).astimezone(KST)
+        if t > now:
+            return t
+    return None
+
+
 def _news_row(add, mk, r, alerts_ok):
     if r.get("kind") == "event":
         add(r["ts"], mk, "속보 사건", f"{r.get('headline', '')[:90]} → 후보 {', '.join(r.get('picks') or []) or '없음'}"
@@ -1010,6 +1020,10 @@ def render_log(cfg, token: str) -> str:
              + (f" → 다음 {nu:%m/%d %H:%M}" if nu else "") + "<br>"
              f"<b>미국 속보</b>: 한국 18:00 ~ 다음날 10:00, {discover.NEWS_EVERY}초마다 뉴스 제목 확인 → 호재면 매수, 보유 종목 악재면 매도<br>"
              "<b>미국 매수·매도</b>: 프리·정규·애프터장(한국 18:00 ~ 다음날 10:00)에 바로. 손절·추적 매도는 정규장(23:30 ~ 06:00) 가격으로만<br>"
+             + f"<b>FOMC</b>: 결과 나오자마자(3초마다 연준 확인) 성명서를 읽고 확신 {discover.FOMC_MIN_CONF:.0%} 이상이면 "
+             "완화→SOXL · 긴축→SOXS 에 주문 가능한 돈 전부 (반대쪽 보유는 매도)"
+             + (f" → 다음 {fomc_next(now):%m/%d %H:%M}" if fomc_next(now) else "")
+             + (f" · 마지막: {e(hb['fomc']['msg'])}" if hb.get("fomc") else "") + "<br>"
              "<b>국내 추천</b> (웹 검색, 하루 1번 · 개장 1시간 전): 08:00 — 새로 살 종목 + 보유 종목 오늘 팔지 점검"
              + (f" → 다음 {nk:%m/%d %H:%M}" if nk else "") + "<br>"
              f"<b>국내 속보</b>: 평일 07:30 ~ 20:00, {discover.NEWS_EVERY}초마다 DART 공시·경제 뉴스 제목 확인 → 호재면 매수, 보유 종목 악재면 매도<br>"
@@ -1785,6 +1799,8 @@ def main() -> int:
     threading.Thread(target=discover.loop, args=(lambda: config.load("paper"), threading.Event(), 60, lambda: config.load("live")),
                      daemon=True).start()
     threading.Thread(target=discover.news_loop, args=(lambda: config.load("paper"), threading.Event(), lambda: config.load("live")),
+                     daemon=True).start()
+    threading.Thread(target=discover.fomc_loop, args=(lambda: config.load("paper"), threading.Event(), lambda: config.load("live")),
                      daemon=True).start()
     from . import discover_kr
     threading.Thread(target=discover_kr.loop, args=(lambda: config.load("paper"), threading.Event(), 60, lambda: config.load("live")),
