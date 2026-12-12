@@ -2664,7 +2664,7 @@ def test_preopen_plan_and_news_sell(tmp_path):
     tr = lambda side, sym, q, px: (sold.append((side, sym, q)) or (q, px))
     b = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 5, tr, rules=True)
     for s_ in ("AAA", "BBB", "CCC"):
-        b.s["positions"][s_] = {"qty": 10, "entry": 10.0, "stop": 8.0, "target": 20.0, "high": 10.0, "ts": now.isoformat(), "until": "2027-03-01T00:00:00-05:00"}
+        b.s["positions"][s_] = {"qty": 10, "entry": 10.0, "stop": 8.0, "target": 20.0, "high": 10.0, "ts": (now - timedelta(days=2)).isoformat(), "until": "2027-03-01T00:00:00-05:00"}
     TC = dc.TargetCall
     calls = {"AAA": TC(action="hold", reason="유지", next_target_pct=10),
              "BBB": TC(action="sell_half", reason="재료 소진", next_target_pct=10), "CCC": "Err: x"}
@@ -2716,13 +2716,13 @@ def test_skip_reasons():
 def test_inverse_hold_days_and_prompt():
     from autostock import discover as dc, discover_kr as kr
     assert dc.hold_days("SQQQ") == dc.INV_DAYS and dc.hold_days("114800") == dc.INV_DAYS and dc.hold_days("ABC") == dc.RULE_DAYS
-    assert "SQQQ" in dc.ALERT_SYSTEM and "SOXS" in dc.SYSTEM and "114800" in kr.ALERT_SYSTEM and "{INV}" not in kr.SYSTEM
+    assert "SOXS" in dc.SYSTEM and "{INV}" not in kr.SYSTEM and "114800" in kr.SYSTEM            # 인버스는 장전 판단에서만
+    assert "SQQQ" not in dc.ALERT_SYSTEM and "114800" not in kr.ALERT_SYSTEM and "{INV}" not in kr.ALERT_SYSTEM
     assert dc.WIRE_WORDS.search("Company announces public offering") and kr.KR_WORDS.search("유상증자 결정")
     a = dc.Alert(is_event=True, headline="h", why="w", confidence=.8,
                  picks=[dc.FastPick(symbol="SQQQ", name="x", reason="r", confidence=.7)])
     q = lambda sym, rng="5d", interval="5m", **k: {"meta": {}, "bars": [(1, 10, 10, 10, 10, 1)]}
-    ep = dc.event_picks(a, q, lambda s_: .05)
-    assert ep.picks[0].theme == "속보 인버스" and "악재" in ep.picks[0].thesis
+    assert dc.event_picks(a, q, lambda s_: .05).picks == []                  # 12/12: 속보로 인버스 안 삼
 
 
 def test_mover_heads():
@@ -2779,6 +2779,7 @@ def test_market_brief_gives_fresh_heads_and_movers(tmp_path):
         "movers": [{"symbol": "ACME", "pct": 12.3, "price": 5, "name": "Acme"}]}), encoding="utf-8")
     s = discover.market_brief(str(tmp_path), now, ET_)
     assert "ACME wins contract" in s and "OLD NEWS" not in s and "Acme(ACME) +12.3%" in s and "December 2026" in s
+    (tmp_path / "news_state.json").write_text(json.dumps({"recent": [{"ts": __import__("time").time() - 600, "p": "Reuters", "t": "ACME wins contract"}]}), encoding="utf-8")
     b = discover.Book(str(tmp_path))
     assert "ACME wins contract" in b.context()
     assert "December 2026" in discover.market_brief(str(tmp_path / "none"), now, ET_)     # 소식이 없어도 날짜 안내는 함
@@ -2828,11 +2829,11 @@ def test_extended_hours_buys_now_but_no_stop(tmp_path):
     dc.live_step(live, now, q)
     assert [c[:2] for c in calls] == [("buy", "EROC")] and "EROC" in live.s["positions"] and "OLD" in live.s["positions"]
     assert seen and all(seen)                                        # 시간외 시세로 판단
-    # 같은 프리장에 속보 악재로 '전부 매도' 표시 → 바로 팖
+    # 12/12: 프리장에 속보 악재로 '전부 매도' 표시 → 시간외엔 안 팔고 정규장에서 팖
     dc.mark_news_sells(live, ["OLD"], "악재", now)
     live.s["checked"] = 0
     dc.live_step(live, now + timedelta(minutes=1), q)
-    assert calls[-1][:2] == ("sell", "OLD") and "OLD" not in live.s["positions"]
+    assert "OLD" in live.s["positions"] and not any(c[:2] == ("sell", "OLD") for c in calls)
     # 장 쉬는 시간(밤 9시 이후)엔 아무것도 안 함
     n = len(calls)
     dc.live_step(live, datetime(2026, 12, 9, 21, 0, tzinfo=ET), q)
@@ -3059,7 +3060,7 @@ def test_fomc_all_in_bear_buys_soxs_and_sells_soxl(tmp_path):
     assert r["symbol"] == "SOXS" and r["bought"] == ["SOXS"] and r["sold"] == ["SOXL"]
     assert ("sell", "SOXL", 10) in sent
     soxs = [x for x in sent if x[0] == "buy" and x[1] == "SOXS"]
-    assert soxs and soxs[0][2] == int(10_000 * dc.CASH_USE / 20)        # 25%·절반 한도 없이 돈 전부
+    assert soxs and soxs[0][2] == int(10_000 * dc.CASH_USE * 0.5 / 20)  # 12/12: 주문 가능한 돈의 절반 (25% 한도와 무관)
     assert dc.hold_days("SOXL") == dc.INV_DAYS == dc.hold_days("SOXS")
     # 같은 성명서는 다시 판단하지 않음
     assert dc.fomc_step(None, folder, lambda: (None, b), now, items_fn=items, text_fn=lambda u: "",
@@ -3086,3 +3087,24 @@ def test_fomc_window_and_min_conf():
     assert not dc.fomc_window(datetime(2027, 1, 27, 14, 30, tzinfo=ET))
     assert not dc.fomc_window(datetime(2027, 1, 26, 14, 0, tzinfo=ET))
     assert dc.MIN_CONF == 0.6 and dc.FOMC_MIN_CONF == 0.6
+
+
+def test_news_sell_strict_rules(tmp_path):
+    """12/12: 속보 악재 매도 7번 중 6번 손실 → 산 지 24시간 안 안 팖, 시간외 안 팖(다음 정규장), 확신 80% 미만 안 팖."""
+    from autostock import discover as dc
+    calls = []
+    tr = lambda side, sym, q, px: (calls.append((side, sym, q)) or (q, px))
+    b = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 999, tr, rules=True, atr_fn=lambda s_: 0.05)
+    post = datetime(2026, 12, 11, 18, 6, tzinfo=ET)                      # 금요일 애프터장
+    for s_, age in (("NEW", 1), ("OLD", 72)):
+        b.s["positions"][s_] = {"qty": 10, "entry": 10.0, "stop": 5.0, "stop0": 5.0, "atr": 0.5, "high": 10.0, "plan": "trail",
+                                "target": 30.0, "ts": (post - timedelta(hours=age)).isoformat(), "until": "2027-03-01T00:00:00-05:00"}
+    assert dc.mark_news_sells(b, ["NEW", "OLD"], "유상증자", post) == ["OLD"]   # 산 지 1시간 → 안 팖
+    q = lambda sym, rng="5d", interval="5m", prepost=False: {"meta": {}, "bars": [(int(post.timestamp()), 10, 10, 10, 10, 1)]}
+    b.step(post, q, ext=True)
+    assert not calls and "OLD" in b.s["positions"]                         # 시간외엔 안 팖
+    mon = datetime(2026, 12, 14, 9, 45, tzinfo=ET)                          # 다음 정규장(월요일)에 팖
+    b.step(mon, lambda sym, rng="5d", interval="5m", prepost=False: {"meta": {}, "bars": [(int(mon.timestamp()), 10, 10, 10, 10, 1)]})
+    assert calls == [("sell", "OLD", 10)] and "NEW" in b.s["positions"]
+    assert dc.NEWS_SELL_CONF == 0.8 and dc.Alert(is_event=False, headline="", why="", confidence=0).sell_confidence == 0
+    assert "sell_confidence" in dc.ALERT_SYSTEM

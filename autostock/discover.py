@@ -551,7 +551,15 @@ class Book:
                     why, px = self._review(sym, pos, last, now)    # 목표 도달 → AI 가 들고 갈지·절반·전부 매도 판단
                 pt = pos.get("plan_today") or {}
                 tz_ = market_hours.KST if self.market == "kr" else market_hours.ET
-                if (not why and not selling and pt.get("day") == now.astimezone(tz_).date().isoformat() and not pt.get("done")
+                today_ = now.astimezone(tz_).date()
+                if pt.get("regular_only"):                    # 12/12: 속보 악재 매도는 정규장에서만 (시간외 헐값 매도 손실), 표시 뒤 3일 안
+                    try:
+                        day_ok = not ext and 0 <= (today_ - datetime.fromisoformat(pt["day"]).date()).days <= 3
+                    except (KeyError, ValueError):
+                        day_ok = False
+                else:
+                    day_ok = pt.get("day") == today_.isoformat()
+                if (not why and not selling and day_ok and not pt.get("done")
                         and pt.get("action") in ("sell_all", "sell_half")):
                     w_, p_ = self._act(sym, pos, last, now, pt["action"], pt.get("label") or "[장전 점검]")
                     if w_:
@@ -592,7 +600,7 @@ class Book:
                     mult = plan["size_mult"] * conf_mult(o.get("confidence")) if plan else 1.0
                     amount = min(eq * self.frac * mult, self.s["cash"], self.budget_usd * MAX_ONE_FRAC if self.trader else 1e18)
                     if o.get("all_in"):
-                        amount = max(min(self.s["cash"], self.budget_usd if self.trader else 1e18), 0)
+                        amount = max(min(self.s["cash"], self.budget_usd if self.trader else 1e18), 0) * o.get("cash_frac", 1.0)
                     if self.trader and self.cash_fn:          # 계좌 현금 전부 모드: 장부 예산 대신 지금 주문 가능한 돈으로
                         if last > entry * 1.01 or time.time() - o.get("tried", 0) < 240:
                             continue
@@ -611,8 +619,8 @@ class Book:
                         cap = sum(p_["qty"] * prices.get(s_, self.s.get("prices", {}).get(s_, p_["entry"]))
                                   for s_, p_ in self.s["positions"].items()) + power
                         amount = min(cap * self.frac * mult, cap * MAX_ONE_FRAC, power * CASH_USE)
-                        if o.get("all_in"):                   # 12/10 사용자: FOMC 결과에 SOXL/SOXS 올인 → 주문 가능한 돈 전부
-                            amount = power * CASH_USE
+                        if o.get("all_in"):                   # FOMC: 주문 가능한 돈 × cash_frac (12/12: 절반)
+                            amount = power * CASH_USE * o.get("cash_frac", 1.0)
                     qty = int(amount / entry)
                     if qty >= 1 and self.trader:              # 실계좌: 지금가 근처 지정가로 실제 매수 (저점 아래로 내려온 뒤라 지금가 ≤ 대략 저점)
                         if last > entry * 1.01:
@@ -1172,15 +1180,29 @@ def apply_preopen(book: "Book", calls: dict, now: datetime, tz=None) -> None:
     book.save()
 
 
-def mark_news_sells(book: "Book", syms, reason: str, now: datetime, tz=None) -> list[str]:
-    """속보 악재: 보유 종목을 오늘 전량 매도로 표시 (정규장 step 에서 실행)."""
+NEWS_SELL_CONF = 0.8      # 12/12: 속보 악재 매도 7번 중 6번 손실(-21만) → 회사 자체의 분명한 큰 악재 + 확신 80% 이상만
+NEWS_SELL_MIN_H = 24      # 산 지 하루 안에는 악재 매도 안 함 (APLD 55분 만에 -7.6% 매도) — 손절선은 그대로
+
+
+def mark_news_sells(book: "Book", syms, reason: str, now: datetime, tz=None, min_age_h: float = NEWS_SELL_MIN_H,
+                    label: str = "[속보 악재]") -> list[str]:
+    """속보 악재: 보유 종목을 전량 매도로 표시. 12/12: 정규장 가격으로만 판다 (시간외에 표시되면 다음 정규장, 3일 안).
+    산 지 min_age_h 시간이 안 된 종목은 건너뛴다 (그건 손절선에 맡김)."""
     tz = tz or market_hours.ET
     today = now.astimezone(tz).date().isoformat()
     got = []
     for sym in syms:
         pos = book.s["positions"].get(sym)
+        try:
+            young = now - datetime.fromisoformat(pos["ts"]) < timedelta(hours=min_age_h) if pos else False
+        except (KeyError, ValueError, TypeError):
+            young = False
+        if young:
+            book.log("trades.jsonl", {"ts": now.isoformat(), "kind": "block", "symbol": sym,
+                                      "why": f"악재 매도 안 함: 산 지 {min_age_h:.0f}시간 안 (손절선에 맡김) · {reason}"[:160]})
+            continue
         if pos and not ((pos.get("plan_today") or {}).get("action") == "sell_all" and pos["plan_today"].get("day") == today):
-            pos["plan_today"] = {"day": today, "action": "sell_all", "reason": reason, "label": "[속보 악재]"}
+            pos["plan_today"] = {"day": today, "action": "sell_all", "reason": reason, "label": label, "regular_only": True}
             book.log("trades.jsonl", {"ts": now.isoformat(), "kind": "news_sell", "symbol": sym, "reason": reason})
             got.append(sym)
     book.save()
@@ -1541,12 +1563,12 @@ ALERT_SYSTEM = """\
 - 고를 종목: 그 사건의 직접 당사자나 직접 수혜 기업만 (발표한 회사, 계약을 따낸 회사, 규제·정책의 직접 수혜 업종 대표 종목).
   제목 끝 [티커]는 기사에 나온 종목. 인수되는 회사는 인수 가격 근처에서 멈추므로 제외. 레버리지 ETF·장외(OTC)·주가 2달러 미만 제외.
 - confidence: '몇 시간~며칠 안에 오른다'는 확신 0~1. 애매하면 0.6 미만. 사건이 아니면 is_event=false, picks 는 빈 목록.
-- 악재도 사건입니다: 시장 전체·업종·초대형주를 며칠 끌어내릴 분명한 악재(관세·규제·전쟁·대형 실적 쇼크·반도체 수출 통제 등)면
-  is_event=true 로 하고, picks 에 아래 인버스 상품 중 맞는 것을 넣으세요 (이 목록 밖의 레버리지·인버스 ETF는 금지).
-  인버스 상품: {INV}
-- sells: 메시지 끝의 '지금 보유 중' 종목에 대한 분명한 악재(실적 쇼크·소송·규제·계약 취소·유상증자·경영진 문제 등)가 있으면 그 티커.
-  애매하거나 관련 없으면 빈 목록. 사건이 아니어도(is_event=false) sells 는 채울 수 있음.
-- 모든 설명은 한국어.""".replace("{INV}", inverse_text(INVERSE_US))
+- 인버스·레버리지 ETF 는 고르지 마세요 (시장 전체 하락 판단은 장전 판단에서만 함). 시장 악재는 is_event=false.
+- sells: 메시지 끝의 '지금 보유 중' 종목에 '그 회사 자체'의 분명하고 큰 악재가 '새로' 나왔을 때만 그 티커:
+  유상증자·대규모 희석, 사기·회계 부정, 실적 가이던스 하향·대형 실적 쇼크, 대형 소송·규제 제재, 핵심 계약 취소, 상장폐지·거래정지 사유.
+  주가가 떨어졌다는 기사, 애널리스트 의견·목표가 하향, 시장·업종 전체 약세, 루머, 며칠 된 이야기는 악재가 아닙니다 → 빈 목록.
+- sell_confidence: 그 악재로 며칠 더 크게 떨어진다는 확신 0~1 (0.8 미만이면 서버가 안 팖, 애매하면 낮게).
+- 모든 설명은 한국어."""
 
 
 class FastPick(BaseModel):
@@ -1563,6 +1585,7 @@ class Alert(BaseModel):
     confidence: float = Field(description="사건이라는 확신도 0~1")
     picks: list[FastPick] = Field(default_factory=list, description="지금 바로 살 종목 0~3개")
     sells: list[str] = Field(default_factory=list, description="'지금 보유 중' 종목 가운데 이 뉴스(악재) 때문에 지금 팔아야 할 티커 (없으면 빈 목록)")
+    sell_confidence: float = Field(default=0.0, description="sells 악재로 며칠 더 크게 떨어진다는 확신 0~1")
 
 
 class EventPicks(BaseModel):
@@ -1810,6 +1833,8 @@ def event_picks(alert: Alert, quote_fn=chart, atr_fn=None) -> EventPicks:
     out = []
     for fp in alert.picks[:3]:
         sym = fp.symbol.upper().strip()
+        if sym in INVERSE_US or sym in INVERSE_KR or sym in LEVER_US:
+            continue                                      # 12/12: 속보로 인버스 사기 중단 (SOXS -16.8%) — 시장 하락 판단은 장전 판단에서만
         d = quote_fn(sym, "1d", "5m", prepost=True)
         if not d or not d["bars"]:
             continue
@@ -1879,7 +1904,7 @@ def news_step(cfg, folder: str, books, now: datetime, fetch=None, screen=None, q
     _log(folder, "news.jsonl", {"ts": now.isoformat(), "kind": "alert", "n_heads": len(new), "usage": u1, "is_event": alert.is_event,
                                 "headline": alert.headline, "confidence": alert.confidence, "sec": round(time.time() - t0, 1)})
     sold = []
-    if getattr(alert, "sells", None):
+    if getattr(alert, "sells", None) and getattr(alert, "sell_confidence", 0) >= NEWS_SELL_CONF:
         with LOCK:
             live = books()[1]
             if live:
@@ -1938,20 +1963,21 @@ def news_loop(cfg_fn, stop: threading.Event, live_cfg_fn=None, every: float = NE
         stop.wait(max(1.0, every - (time.time() - t0)))
 
 
-# ── FOMC: 결과(성명서)가 나오는 순간 읽고 SOXL(완화·호재) 또는 SOXS(긴축·악재)에 주문 가능한 돈 전부 (12/10 사용자) ──
+# ── FOMC: 결과(성명서)가 나오는 순간 읽고 SOXL(완화·호재) 또는 SOXS(긴축·악재)에 주문 가능한 돈의 절반 (12/10 사용자, 12/12 절반으로) ──
 # 연준 보도자료 RSS 를 결정일 13:59:30~14:10 ET 에는 3초마다, 그 밖의 거래 시간엔 60초마다(예정에 없던 긴급 회의 대비) 확인.
 # 날짜가 틀려도 60초 확인이 잡는다. 성명서 본문을 바로 읽어 Claude 가 방향·확신도를 정하고, 확신 60% 이상이면 산다.
 FED_FEED = "https://www.federalreserve.gov/feeds/press_monetary.xml"
 FOMC_DAYS = {"2027-01-27", "2027-03-17", "2027-04-28", "2027-06-09", "2027-07-28", "2027-09-22", "2027-11-17"}  # 결정일(ET, 잠정)
 FOMC_FAST, FOMC_SLOW = 3, 60          # 초
 FOMC_MIN_CONF = 0.6
+FOMC_CASH_FRAC = 0.5                  # 12/12 사용자 승인: 올인 대신 주문 가능한 돈의 절반
 FOMC_BULL, FOMC_BEAR = "SOXL", "SOXS"
 FOMC_RE = re.compile(r"FOMC statement|Federal Open Market Committee (?:statement|issues)", re.I)
 FOMC_SYSTEM = """\
 당신은 FOMC 발표 직후 몇 초 안에 방향을 정하는 미국 반도체 단타 트레이더입니다. 방금 나온 FOMC 성명서와, 발표 전 최근 뉴스 제목(시장 기대)을 봅니다.
 - 시장 기대와 비교해 성명서가 완화적(금리 인하·인하 예고·긴축 종료·예상보다 부드러운 문구)이면 direction="bull" → 반도체 3배 SOXL 을 삽니다.
 - 긴축적(인상·인상 예고·예상보다 매파적·인하 기대 꺾임)이면 direction="bear" → 반도체 하락 3배 SOXS 를 삽니다.
-- 예상과 똑같아 방향이 불분명하면 direction="none". 주문 가능한 돈 전부를 넣는 거래라 애매하면 confidence 0.6 미만으로 주세요.
+- 예상과 똑같아 방향이 불분명하면 direction="none". 주문 가능한 돈의 절반을 넣는 거래라 애매하면 confidence 0.6 미만으로 주세요.
 - confidence: 발표 뒤 몇 시간~하루 동안 그 방향으로 움직일 확신 0~1.
 - 모든 설명은 한국어."""
 
@@ -2019,8 +2045,9 @@ def all_in_order(live: "Book", sym: str, conf: float, why: str, now: datetime, q
     live.s["orders"].append({"symbol": sym, "buy_below": round(last * 1.03, 4), "stop": round(last * (1 - sp), 4),
                              "target": round(last * (1 + 2 * sp), 4), "horizon_days": INV_DAYS, "ts": now.isoformat(),
                              "expires": (now + timedelta(hours=6)).isoformat(), "thesis": why, "theme": "FOMC",
-                             "confidence": conf, "now": True, "all_in": True})
-    live.log("trades.jsonl", {"ts": now.isoformat(), "kind": "queue", "symbol": sym, "confidence": conf, "why": ("[FOMC 올인] " + why)[:100]})
+                             "confidence": conf, "now": True, "all_in": True, "cash_frac": FOMC_CASH_FRAC})
+    live.log("trades.jsonl", {"ts": now.isoformat(), "kind": "queue", "symbol": sym, "confidence": conf,
+                              "why": (f"[FOMC 현금 {FOMC_CASH_FRAC:.0%}] " + why)[:100]})
     live.save()
     return ""
 
@@ -2056,7 +2083,7 @@ def fomc_step(cfg, folder: str, books, now: datetime, items_fn=fed_items, text_f
             if live is None:
                 skip = {sym: "실매매 꺼짐"}
             else:
-                sold = mark_news_sells(live, [other], f"FOMC 반대 방향: {why}"[:160], now)
+                sold = mark_news_sells(live, [other], f"FOMC 반대 방향: {why}"[:160], now, min_age_h=0, label="[FOMC]")
                 block = all_in_order(live, sym, call.confidence, why, now, quote_fn, atr_fn)
                 if block:
                     skip = {sym: block}
@@ -2067,7 +2094,7 @@ def fomc_step(cfg, folder: str, books, now: datetime, items_fn=fed_items, text_f
                                 "headline": head, "confidence": call.confidence, "sec": round(time.time() - t0, 1)})
     _log(folder, "news.jsonl", {"ts": now.isoformat(), "kind": "event", "headline": head, "picks": [sym] if sym else [],
                                 "bought": bought, "news_ts": it["ts"], "sec": round(time.time() - t0, 1),
-                                "reasons": {sym: f"[FOMC 올인] {call.reason}"} if sym else {}, "conf": {sym: call.confidence} if sym else {},
+                                "reasons": {sym: f"[FOMC 현금 {FOMC_CASH_FRAC:.0%}] {call.reason}"} if sym else {}, "conf": {sym: call.confidence} if sym else {},
                                 "skip": skip, "sold": sold, "fomc": call.model_dump()})
     return {"call": call.model_dump(), "symbol": sym, "bought": bought, "sold": sold, "skip": skip}
 

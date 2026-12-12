@@ -403,13 +403,14 @@ ALERT_SYSTEM = """\
 - '[회사명 123456 오늘 +12%]' 처럼 시작하는 제목은 오늘 실제로 크게 움직이는 종목의 기사입니다 (몇 시간 전 기사일 수 있음).
   그 움직임의 원인이 며칠 더 이어질 재료면 사건으로 보세요 (전일보다 이미 25% 넘게 오른 종목은 서버가 알아서 안 삼).
 - 고를 종목: 공시한 회사나 직접 수혜 기업만. 상한가 근처까지 이미 오른 종목, 시가총액 상위 10위 초대형주, ETF·스팩 제외.
-- 악재도 사건입니다: 시장 전체를 며칠 끌어내릴 분명한 악재(관세·전쟁·북한 도발·반도체 수출 통제·금융 위기 등)면 is_event=true 로 하고
-  picks 에 아래 인버스 상품 중 맞는 것을 넣으세요 (이 목록 밖의 ETF는 금지): {INV}
+- 인버스·레버리지 ETF 는 고르지 마세요 (시장 전체 하락 판단은 장전 판단에서만 함). 시장 악재는 is_event=false.
 - symbol 은 6자리 종목코드 (정확해야 함, 모르면 고르지 말 것).
 - confidence: '몇 시간~며칠 안에 오른다'는 확신 0~1. 애매하면 0.6 미만. 사건이 아니면 is_event=false, picks 는 빈 목록.
-- sells: 메시지 끝의 '지금 보유 중' 종목에 분명한 악재(실적 쇼크·유상증자·CB 발행·소송·계약 해지·거래정지 사유·횡령 등)가 있으면 그 코드.
-  애매하거나 관련 없으면 빈 목록. 사건이 아니어도(is_event=false) sells 는 채울 수 있음.
-- 모든 설명은 한국어.""".replace("{INV}", us.inverse_text(us.INVERSE_KR))
+- sells: 메시지 끝의 '지금 보유 중' 종목에 '그 회사 자체'의 분명하고 큰 악재가 '새로' 나왔을 때만 그 코드:
+  유상증자·CB/BW 대량 발행, 횡령·배임·회계 부정, 대형 실적 쇼크, 대형 소송·제재, 핵심 계약 해지, 상장폐지·거래정지 사유.
+  주가 하락 기사, 증권사 의견, 시장·업종 전체 약세, 루머, 며칠 된 이야기는 악재가 아닙니다 → 빈 목록.
+- sell_confidence: 그 악재로 며칠 더 크게 떨어진다는 확신 0~1 (0.8 미만이면 서버가 안 팖, 애매하면 낮게).
+- 모든 설명은 한국어."""
 
 
 class KRFastPick(BaseModel):
@@ -426,6 +427,7 @@ class KRAlert(BaseModel):
     confidence: float = Field(description="사건이라는 확신도 0~1")
     picks: list[KRFastPick] = Field(default_factory=list, description="지금 바로 살 종목 0~3개")
     sells: list[str] = Field(default_factory=list, description="'지금 보유 중' 종목 가운데 이 뉴스(악재) 때문에 지금 팔아야 할 6자리 코드 (없으면 빈 목록)")
+    sell_confidence: float = Field(default=0.0, description="sells 악재로 며칠 더 크게 떨어진다는 확신 0~1")
 
 
 def kr_movers(broker) -> list[dict]:
@@ -516,7 +518,7 @@ def news_step(cfg, folder: str, live_fn, now: datetime, fetch=None, screen=None,
     us._log(folder, "news.jsonl", {"ts": now.isoformat(), "kind": "alert", "n_heads": len(new), "usage": u1, "is_event": alert.is_event,
                                    "headline": alert.headline, "confidence": alert.confidence, "sec": round(time.time() - t0, 1)})
     sold = []
-    if getattr(alert, "sells", None):
+    if getattr(alert, "sells", None) and getattr(alert, "sell_confidence", 0) >= us.NEWS_SELL_CONF:
         with us.LOCK:
             live = live_fn()
             if live:
