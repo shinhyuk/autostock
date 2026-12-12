@@ -3185,3 +3185,22 @@ def test_ai_buys_half_in_downtrend(tmp_path):
         return sent[0]
     up, dn = run(True), run(False)
     assert dn == int(up * dc.DOWN_MULT) or abs(dn - up * dc.DOWN_MULT) <= 1
+
+
+def test_core_all_stops_ai_buys(tmp_path):
+    from autostock import discover as dc
+    sent = []
+    def trader(side, sym, qty, ref):
+        trader.sent = True; sent.append((side, sym)); return qty, ref
+    trader.account = lambda: {"holdings": [], "open": []}
+    b = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, dc.ALL_CASH_FRAC, 999, trader, rules=True, atr_fn=lambda s_: 0.05,
+                cash_fn=lambda s_, p: 10_000.0, no_buy=dc.CORE_ALL_MSG)
+    now = datetime(2026, 12, 14, 10, 0, tzinfo=ET)
+    rows = [{"symbol": "AAA", "last": 10.0, "hard": "", "confidence": 0.9, "stop": 8.0, "target": 14.0, "horizon_days": 20,
+             "thesis": "x", "theme": "t"}]
+    assert dc.buy_now(rows, b, now) == [] and not b.s["orders"]
+    b.s["orders"].append(_live_order("AAA", 10.0, now))
+    t = int(now.timestamp())
+    b.step(now, lambda sym, rng="5d", interval="5m", prepost=False: {"meta": {}, "bars": [(t, 10, 10, 10, 10, 1)]})
+    assert not sent and b.s["orders"][0]["err"] == dc.CORE_ALL_MSG
+    assert dc.all_in_order(b, "SOXL", 0.9, "x", now) == dc.CORE_ALL_MSG

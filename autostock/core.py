@@ -231,3 +231,43 @@ def card_html(data_dir: str, frac: float, quote_fn, e=None) -> str:
             + f"<div class=s>전략이 가진 것: {e(held)}</div>{last}"
             "<div class=s style='opacity:.75'>규칙: QQQ 200일선 아래면 주식 0%. 위면 목표 변동성 35% ÷ 최근 20일 변동성만큼 QQQ~TQQQ(최대 3배). "
             "백테스트 2001~2026: 연 +14.9% · 최대 낙폭 -45% (QQQ 보유 +10.4% · -70%)</div></section>")
+
+
+_SERIES: dict = {}
+
+
+def series(quote_fn, ttl: float = 600, n: int = 260) -> dict | None:
+    """화면 차트용: 최근 n 거래일 QQQ 종가와 200일선 (10분 캐시)."""
+    if _SERIES.get("at", 0) > time.time() - ttl:
+        return _SERIES.get("v")
+    v = None
+    try:
+        d = quote_fn(BASE, "2y", "1d")
+        if d and d["bars"]:
+            c = [b[4] for b in d["bars"]]
+            live = quote_fn(BASE, "1d", "5m")
+            if live and live["bars"] and datetime.fromtimestamp(live["bars"][-1][0], market_hours.ET).date() != \
+                    datetime.fromtimestamp(d["bars"][-1][0], market_hours.ET).date():
+                c.append(live["bars"][-1][4])
+            elif live and live["bars"]:
+                c[-1] = live["bars"][-1][4]
+            sma = [sum(c[i - SMA_N + 1:i + 1]) / SMA_N if i >= SMA_N - 1 else None for i in range(len(c))]
+            v = {"c": c[-n:], "s": sma[-n:]}
+    except Exception:
+        v = None
+    _SERIES.update(at=time.time(), v=v)
+    return v
+
+
+def next_run_kst(now_et: datetime) -> datetime | None:
+    """다음 판단 시각 (한국 시간)."""
+    from datetime import timedelta
+    d = now_et.date()
+    for k in range(10):
+        day = d + timedelta(days=k)
+        if not market_hours.trading_day(day):
+            continue
+        t = datetime(day.year, day.month, day.day, RUN_FROM[0], RUN_FROM[1], tzinfo=market_hours.ET)
+        if t > now_et or (k == 0 and (now_et.hour, now_et.minute) <= RUN_TO):
+            return t.astimezone(market_hours.KST)
+    return None

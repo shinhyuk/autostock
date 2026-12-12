@@ -260,6 +260,7 @@ DAILY_ORDERS = 8              # 하루 실주문(매수) 최대 횟수 — 잘�
 FULL_MSG = "보유 종목 수가 한도 {m}개에 참 (지금 {n}개) → 자리 나면 삼"
 CASH_USE = 0.97               # 주문 가능 금액 중 실제로 쓰는 비율 (수수료·가격 변동 여유)
 ALL_CASH_FRAC = 0.25          # 계좌 현금 전부 모드: 종목당 기준 = (AI 보유 + 주문 가능 현금)의 25% × 위험·확신도 배수
+CORE_ALL_MSG = "핵심 ETF 전략이 돈 100% 사용 → AI 새 매수 안 함"
 DOWN_MULT = 0.5               # 시장 하락 추세(QQQ < 200일선)일 때 AI 종목 금액 배수
 MAX_ONE_FRAC = 0.5             # 실계좌: 한 종목에 예산의 절반 넘게는 안 넣음
 
@@ -281,7 +282,7 @@ GONE_CHECKS = 5                  # 장부엔 있는데 계좌에 없다는 확�
 class Book:
     def __init__(self, folder: str, usdkrw: float = 1400.0, start_krw: float = START_KRW, frac: float = POS_FRAC,
                  max_pos: int = MAX_POS, trader=None, rules: bool = False, atr_fn=None, account_fn=None, adopt=(),
-                 reviewer=None, cash_fn=None, market: str = "us", regime_fn=None):
+                 reviewer=None, cash_fn=None, market: str = "us", regime_fn=None, no_buy: str = ""):
         """trader(side, symbol, qty, ref_price) → (체결 수량, 체결가) 또는 None. 없으면 가상 체결.
         rules=True 면 Claude 가 적은 손절·목표 대신 데이터로 정한 규칙(ATR 첫 손절·추적 손절·60거래일·같은 위험 금액)을 쓴다.
         account_fn() → {"holdings": [{symbol, qty, avg, last}], "open": [{symbol, side, qty, price}]} 실계좌 잔고·미체결.
@@ -296,6 +297,7 @@ class Book:
         self.adopt = [x.strip().upper() for x in adopt if x.strip()]
         self.reviewer = reviewer
         self.market = market            # "us" 또는 "kr" (kr 이면 금액 단위가 원: usdkrw=1 로 만든다)
+        self.no_buy = no_buy            # 12/12: 핵심 ETF 전략이 돈 100% → AI 새 매수 안 함 (보유 종목 손절·추적 매도는 계속)
         self.regime_fn = regime_fn      # regime_fn() → {"above": QQQ 가 200일선 위?} — 하락 추세면 AI 매수 금액 절반 (12/12 백테스트)
         self.cash_fn = cash_fn          # cash_fn(sym, price) → 지금 주문 가능한 달러. 있으면 예산 = AI 보유 평가액 + 이 돈 (계좌 현금 전부)
         self.lock = threading.Lock()
@@ -595,6 +597,9 @@ class Book:
                         self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "block", "symbol": sym, "why": full})
                     o["err"] = full
                     continue
+                if self.no_buy and self.trader:
+                    o["err"] = self.no_buy
+                    continue
                 if lo <= o["buy_below"] and len(self.s["positions"]) < self.max_pos and sym not in self.s["positions"]:
                     eq = self.equity(prices)
                     entry = o["buy_below"]
@@ -790,6 +795,8 @@ def buy_now(rows: list[dict], live: Book, now: datetime, n: int = BUY_PER_RUN, m
              and r["stop"] < r["last"] < r["target"]]
     cands.sort(key=lambda r: -r["confidence"])
     picked = []
+    if getattr(live, "no_buy", ""):
+        return picked                                 # 핵심 ETF 전략이 돈 100%
     for r in cands:
         sym = r["symbol"]
         if len(picked) >= n:
@@ -1261,7 +1268,8 @@ def live_book(live_cfg_fn):
             return power
     return Book(os.path.join(lc.data_dir, "discover_live"), lc.usdkrw, budget, *live_sizing(lc), _live["trader"], rules=True,
                 adopt=adopt, reviewer=lambda sym, pos, last: review_target(lc.model, sym, pos, last), cash_fn=cash_fn,
-                regime_fn=_regime)
+                regime_fn=_regime,
+                no_buy=CORE_ALL_MSG if (getattr(lc, "core_frac", 0) or 0) >= 0.999 else "")
 
 
 def _regime():
@@ -1818,6 +1826,8 @@ def skip_reasons(rows: list[dict], guarded: list[dict], live, bought: list[str],
         c = r.get("confidence") or 0
         if live is None:
             out[sym] = "실매매 꺼짐"
+        elif getattr(live, "no_buy", ""):
+            out[sym] = live.no_buy
         elif sym in {h["symbol"] for h in (live.s.get("acct_snap") or {}).get("holdings") or [] if h.get("qty", 0) > 0}:
             out[sym] = "증권사 잔고에 이미 있음"
         elif sym in live.s["positions"]:
@@ -2080,6 +2090,8 @@ def all_in_order(live: "Book", sym: str, conf: float, why: str, now: datetime, q
     """실계좌 장부에 '주문 가능한 돈 전부' 매수 주문을 건다. 막히면 이유(문자열), 걸리면 ''."""
     if sym in live.s["positions"]:
         return "AI가 이미 사 둔 종목"
+    if getattr(live, "no_buy", ""):
+        return live.no_buy
     d = quote_fn(sym, "1d", "5m", prepost=True)
     if not d or not d["bars"]:
         return "시세 없음"
