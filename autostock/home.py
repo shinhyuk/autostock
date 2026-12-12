@@ -119,6 +119,38 @@ def _hb(data_dir: str) -> dict:
         return {}
 
 
+def _kr_ai_positions(data_dir: str) -> dict:
+    try:
+        with open(os.path.join(data_dir, "discover_kr_live", "state.json"), encoding="utf-8") as f:
+            return json.load(f).get("positions") or {}
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def account_total(cache: dict, fx_default: float) -> dict:
+    """총자산 하나로 통일 (홈 맨 위·돈 배분·성적이 모두 이 값). 12/12 사용자: '총자산 표기가 이상'.
+    전에는 해외 잔고 API 의 총자산(국내 주식 빠짐)을 썼고, 칸마다 따로 계산해 합이 안 맞았다.
+    1순위: 계좌 전체 자산(국내+해외+예수금, 증권사 앱의 총자산). 없으면 해외 총자산 + 국내 주식.
+    현금 = 총자산 − 주식 (결제 전 금액이 이중으로 잡히지 않게 남는 값으로)."""
+    summ = cache.get("summary") or {}
+    fx = summ.get("usd_rate") or fx_default
+    val = lambda h: h.get("value") or (h.get("last") or h.get("avg") or 0) * h["qty"]   # noqa: E731
+    us = [h for h in cache.get("holdings") or [] if h.get("qty", 0) > 0]
+    kr = [h for h in cache.get("kr_holdings") or [] if h.get("qty", 0) > 0]
+    us_krw = sum(val(h) for h in us) * fx
+    kr_krw = sum(val(h) for h in kr)
+    pnl = sum(h.get("pnl") or 0 for h in us) * fx + sum(h.get("pnl") or 0 for h in kr)
+    a = cache.get("assets") or {}
+    whole = a.get("total") or a.get("net")
+    if whole and whole >= (us_krw + kr_krw) * 0.97:
+        total, src = whole, "계좌 전체"
+    else:
+        base = summ.get("total_krw") or (us_krw + (summ.get("cash_krw") or 0) + (summ.get("usd_cash") or 0) * fx)
+        total, src = (base + kr_krw if base else None), "해외 + 국내 주식"
+    return {"total": total, "us": us_krw, "kr": kr_krw, "cash": max(0.0, (total or 0) - us_krw - kr_krw),
+            "pnl": pnl, "fx": fx, "src": src, "usd_cash": summ.get("usd_cash"), "krw_cash": summ.get("cash_krw")}
+
+
 def render_home(lc, cache: dict, ai_state: dict, quote_fn, activity: list[dict], now: datetime | None = None) -> str:
     """lc: 실계좌 설정 · cache: 증권사 잔고 캐시 · ai_state: AI 실계좌 장부 · activity: [{t, mk, kind, text, tone}] (최신 먼저)."""
     now = now or datetime.now(KST)
@@ -131,27 +163,31 @@ def render_home(lc, cache: dict, ai_state: dict, quote_fn, activity: list[dict],
     aipos = ai_state.get("positions") or {}
     out = []
 
-    # ── 총자산
+    # ── 총자산 (한 번 계산해서 화면 전체가 같은 값을 씀)
     val = lambda h: h.get("value") or (h.get("last") or h.get("avg") or 0) * h["qty"]   # noqa: E731
-    stock_usd = sum(val(h) for h in holds)
-    pnl_usd = sum(h.get("pnl") or 0 for h in holds)
-    total = summ.get("total_krw") or (stock_usd * fx + (summ.get("cash_krw") or 0) + (summ.get("usd_cash") or 0) * fx)
-    base = stock_usd - pnl_usd
-    cls = "up" if pnl_usd > 0 else "dn" if pnl_usd < 0 else "mut"
+    A = account_total(cache, lc.usdkrw)
+    total = A["total"]
+    stock_krw = A["us"] + A["kr"]
+    base = stock_krw - A["pnl"]
+    cls = "up" if A["pnl"] > 0 else "dn" if A["pnl"] < 0 else "mut"
     at = cache.get("at")
-    out.append("<section class='card hero'><div class=lab><span>총자산</span>"
-               + (f"<span class=num>{datetime.fromtimestamp(at, KST):%H:%M} 기준</span>" if at else "") + "</div>"
-               f"<div class='tot num'>{total:,.0f}원</div>"
-               + (f"<div class='chg num {cls}'>주식 {pnl_usd * fx:+,.0f}원 ({pnl_usd / base * 100:+.1f}%)</div>" if base > 0 else "")
-               + "<div class=chips>"
-               + f"<span>주식 <b class=num>{stock_usd * fx / 1e4:,.0f}만</b></span>"
-               + (f"<span>달러 <b class=num>${summ['usd_cash']:,.0f}</b></span>" if summ.get("usd_cash") is not None else "")
-               + (f"<span>원화 <b class=num>{summ['cash_krw'] / 1e4:,.0f}만</b></span>" if summ.get("cash_krw") is not None else "")
-               + f"<span>환율 <b class=num>{fx:,.0f}</b></span></div></section>")
+    if total:
+        out.append("<section class='card hero'><div class=lab><span>총자산 · 증권사 계좌 전체</span>"
+                   + (f"<span class=num>{datetime.fromtimestamp(at, KST):%H:%M} 기준</span>" if at else "") + "</div>"
+                   f"<div class='tot num'>{total:,.0f}원</div>"
+                   + (f"<div class='chg num {cls}'>보유 주식 평가손익 {A['pnl']:+,.0f}원 ({A['pnl'] / base * 100:+.1f}%)</div>" if base > 0 else "")
+                   + "<div class=chips>"
+                   + f"<span>미국 주식 <b class=num>{A['us'] / 1e4:,.0f}만</b></span>"
+                   + (f"<span>국내 주식 <b class=num>{A['kr'] / 1e4:,.0f}만</b></span>" if A["kr"] else "")
+                   + f"<span>현금 <b class=num>{A['cash'] / 1e4:,.0f}만</b></span>"
+                   + f"<span>환율 <b class=num>{fx:,.0f}</b></span></div></section>")
+    else:
+        out.append("<section class='card hero'><div class=lab><span>총자산</span></div>"
+                   "<div class=why>증권사 잔고를 불러오는 중… (30초마다 갱신)</div></section>")
 
     # ── 성적: 실제 vs 예상
     ser0 = core.series(quote_fn)
-    out.append(perf_card(lc.data_dir, summ.get("total_krw"), ser0["c"][-1] if ser0 and ser0.get("c") else None, now))
+    out.append(perf_card(lc.data_dir, total, ser0["c"][-1] if ser0 and ser0.get("c") else None, now))
 
     # ── 지금 전략
     sig = core.preview(quote_fn) or cst.get("sig") or {}
@@ -200,24 +236,28 @@ def render_home(lc, cache: dict, ai_state: dict, quote_fn, activity: list[dict],
 
     # ── 돈 배분
     px = {h["symbol"]: (h.get("last") or h.get("avg") or 0) for h in holds}
-    core_usd = sum(q * px.get(s, (cst.get("px") or {}).get(s, 0)) for s, q in own.items())
-    ai_usd = sum(p["qty"] * px.get(s, (ai_state.get("prices") or {}).get(s, p["entry"])) for s, p in aipos.items())
-    other_usd = max(0.0, stock_usd - core_usd - ai_usd)
-    cash_usd = (summ.get("usd_cash") or 0) + (summ.get("cash_krw") or 0) / fx
-    parts = [("핵심 ETF", core_usd, "var(--core)"), ("AI 종목", ai_usd, "var(--ai)"),
-             ("직접 산 종목", other_usd, "var(--kr)"), ("현금", cash_usd, "var(--cash)")]
-    tot = sum(v for _, v, _ in parts) or 1
+    core_krw = sum(q * px.get(s, (cst.get("px") or {}).get(s, 0)) for s, q in own.items()) * fx
+    ai_krw = sum(p["qty"] * px.get(s, (ai_state.get("prices") or {}).get(s, p["entry"])) for s, p in aipos.items()) * fx
+    krh = [h for h in cache.get("kr_holdings") or [] if h.get("qty", 0) > 0]
+    krpos = _kr_ai_positions(lc.data_dir)
+    kr_ai = sum(val(h) for h in krh if h["symbol"] in krpos)
+    core_krw, ai_krw = min(core_krw, A["us"]), min(ai_krw, max(0.0, A["us"] - core_krw))
+    other = max(0.0, A["us"] + A["kr"] - core_krw - ai_krw - kr_ai)
+    parts = [("핵심 ETF", core_krw, "var(--core)"), ("AI 종목 (미국)", ai_krw, "var(--ai)"),
+             ("AI 종목 (국내)", kr_ai, "var(--ai)"), ("직접 산 종목", other, "var(--kr)"), ("현금", A["cash"], "var(--cash)")]
+    tot = total or sum(v for _, v, _ in parts) or 1
     out.append("<h2 class=sec>돈 배분</h2><section class=card>"
-               f"<div class=lab><span>목표: 핵심 {frac * 100:.0f}% · AI {100 - frac * 100:.0f}%</span></div>"
+               f"<div class=lab><span>목표: 핵심 {frac * 100:.0f}% · AI {100 - frac * 100:.0f}%</span>"
+               f"<span class=num>합계 {tot / 1e4:,.0f}만</span></div>"
                "<div class=stack>" + "".join(f"<i style='width:{v / tot * 100:.1f}%;background:{c}'></i>" for _, v, c in parts if v > 0) + "</div>"
                "<div class=rows>" + "".join(f"<div class=r><span class=k><i style='background:{c}'></i>{n}</span>"
-                                            f"<span class='v num'>{v * fx:,.0f}원<small>{v / tot * 100:.0f}%</small></span></div>"
-                                            for n, v, c in parts if v > 0.5 or n in ("핵심 ETF", "AI 종목"))
+                                            f"<span class='v num'>{v:,.0f}원<small>{v / tot * 100:.0f}%</small></span></div>"
+                                            for n, v, c in parts if v >= 1 or n in ("핵심 ETF", "AI 종목 (미국)"))
                + "</div>" + ("<div class=why style='margin-top:8px'>AI 종목이 팔리면 그 돈이 목표 비율에 맞게 핵심 ETF 로 옮겨갑니다.</div>"
-                            if frac > 0 and core_usd < tot * frac * 0.9 else "") + "</section>")
+                            if frac > 0 and core_krw < tot * frac * 0.9 else "") + "</section>")
 
-    # ── 보유 종목
-    if holds:
+    # ── 보유 종목 (미국 달러 → 원화 환산, 국내는 원화 그대로)
+    if holds or krh:
         rows = []
         for h in sorted(holds, key=lambda h: -val(h)):
             s = h["symbol"]
@@ -229,6 +269,16 @@ def render_home(lc, cache: dict, ai_state: dict, quote_fn, activity: list[dict],
                         f"<div class=nm><b>{e(s)}</b>{tag}<div>{h['qty']:,}주 · {e(h.get('name') or '')}</div></div>"
                         f"<div class=pv><b class=num>{val(h) * fx:,.0f}원</b><div class='num {c2}'>{pl * fx:+,.0f}원"
                         + (f" ({pp:+.1f}%)" if pp is not None else "") + "</div></div></div>")
+        for h in sorted(krh, key=lambda h: -val(h)):
+            s, nm = h["symbol"], h.get("name") or h["symbol"]
+            tag = "<span class='tag a'>AI</span>" if s in krpos else "<span class='tag m'>직접</span>"
+            pl, pp = h.get("pnl") or 0, h.get("pnl_pct")
+            c2 = "up" if pl > 0 else "dn" if pl < 0 else "mut"
+            rows.append(f"<div class=hl><div class=lg style='background:{_sym_color(s)}'>{e(nm[:2])}</div>"
+                        f"<div class=nm><b>{e(nm)}</b>{tag}<div>{h['qty']:,}주 · 국내 {e(s)}</div></div>"
+                        f"<div class=pv><b class=num>{val(h):,.0f}원</b><div class='num {c2}'>{pl:+,.0f}원"
+                        + (f" ({pp:+.1f}%)" if pp is not None else "") + "</div></div></div>")
+        holds = holds + krh
         out.append(f"<h2 class=sec>보유 {len(holds)}종목</h2><section class=card style='padding:6px 18px'>" + "".join(rows) + "</section>")
 
     # ── 최근 활동
@@ -251,6 +301,7 @@ def render_home(lc, cache: dict, ai_state: dict, quote_fn, activity: list[dict],
 
 # ── 성적: 실제 vs 예상 (12/12 사용자) ─────────────────────────
 EXP_LO, EXP_MID, EXP_HI = 0.10, 0.12, 0.14      # 예상 연 수익 (백테스트 13.8% 를 보수적으로 낮춘 범위)
+PERF_BASIS = 2                                   # 2 = 계좌 전체 총자산 (국내 주식 포함, 12/12 수정)
 
 
 def perf_path(data_dir: str) -> str:
@@ -272,6 +323,8 @@ def record_perf(data_dir: str, total_krw: float | None, qqq: float | None = None
     now = (now or datetime.now(KST)).astimezone(KST)
     day = now.date().isoformat()
     p = load_perf(data_dir)
+    if p.get("basis") != PERF_BASIS:                     # 총자산 계산 방식이 바뀌면 기준점을 다시 잡음 (예전 값과 섞이지 않게)
+        p = {"basis": PERF_BASIS}
     if not p.get("start"):
         p["start"] = {"day": day, "krw": total_krw, "qqq": qqq}
     elif qqq and not p["start"].get("qqq"):

@@ -3227,3 +3227,27 @@ def test_home_perf_actual_vs_expected(tmp_path):
     assert f"+{lo:.2f}%" in h and "1년 뒤" in h and "<svg" in h
     assert "예상보다 낮음" in home.perf_card(d, 9_500_000, 650.0, t0 + timedelta(days=60))
     assert "오늘부터" in home.perf_card(str(tmp_path / "none"), 1e7, None)
+
+
+def test_home_total_includes_kr_and_parts_add_up(tmp_path):
+    """12/12 사용자 '총자산 표기가 이상': 국내 주식 포함, 위·돈 배분·성적이 같은 총자산, 칸 합 = 총자산."""
+    from autostock import home
+    us = [{"symbol": "NVDA", "qty": 2, "value": 400.0, "pnl": -20.0}]
+    kr = [{"symbol": "005930", "name": "삼성전자", "qty": 10, "value": 700_000, "pnl": 30_000, "pnl_pct": 4.5}]
+    summ = {"total_krw": 5_000_000, "usd_rate": 1400.0, "usd_cash": 1000.0, "cash_krw": 2_640_000}
+    # 1) 계좌 전체 자산이 있으면 그 값 (국내 주식 포함)
+    A = home.account_total({"holdings": us, "kr_holdings": kr, "summary": summ, "assets": {"total": 5_700_000}}, 1300)
+    assert A["total"] == 5_700_000 and A["us"] == 560_000 and A["kr"] == 700_000
+    assert abs(A["us"] + A["kr"] + A["cash"] - A["total"]) < 1 and A["pnl"] == -28_000 + 30_000
+    # 2) 없으면 해외 총자산 + 국내 주식
+    B = home.account_total({"holdings": us, "kr_holdings": kr, "summary": summ}, 1300)
+    assert B["total"] == 5_700_000 and B["src"] == "해외 + 국내 주식"
+    # 3) 말이 안 되는 전체 자산(주식보다 적음)은 무시
+    C = home.account_total({"holdings": us, "kr_holdings": kr, "summary": summ, "assets": {"total": 100}}, 1300)
+    assert C["total"] == 5_700_000
+    # 성적 기준점: 계산 방식이 바뀌면 다시 시작
+    d = str(tmp_path)
+    with open(home.perf_path(d), "w") as f:
+        json.dump({"start": {"day": "2026-12-12", "krw": 5_000_000}, "days": {}}, f)
+    p = home.record_perf(d, 5_700_000, 640.0, datetime(2026, 12, 12, 20, 0, tzinfo=home.KST))
+    assert p["basis"] == home.PERF_BASIS and p["start"]["krw"] == 5_700_000

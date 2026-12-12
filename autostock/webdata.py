@@ -142,6 +142,18 @@ def _fetch_account(cfg, mode: str) -> dict:
             except Exception as e:                # 계좌 총자산도 부가 정보
                 log.info("계좌 자산 조회 실패: %s", e)
                 summary = {"error": f"{type(e).__name__}: {e}"[:160]}
+            kr_holds, assets = None, None
+            if creds.env == "real":                   # 12/12: 총자산에 국내 주식도 (해외 잔고 API 의 총자산엔 국내 주식이 빠짐)
+                from .brokers.kis import KISDomesticBroker
+                kb = KISDomesticBroker(_client(cfg, creds), creds.account_no, creds.account_product)
+                try:
+                    kr_holds = kb.holdings()
+                except Exception as e:
+                    log.info("국내 잔고 조회 실패: %s", e)
+                try:
+                    assets = kb.account_assets()
+                except Exception as e:
+                    log.info("계좌 전체 자산 조회 실패: %s", e)
             realized = _realized_cache.get(mode)
             if creds.env == "real" and (not realized or time.time() - realized.get("at", 0) > 300):
                 try:                                  # 증권사가 계산한 실현손익 (5분마다)
@@ -154,7 +166,8 @@ def _fetch_account(cfg, mode: str) -> dict:
                 _realized_cache[mode] = realized
         finally:
             _kis_lock.release()
-        return {"source": "증권사 잔고 (한국투자증권)", "holdings": holds, "cash": cash, "summary": summary, "at": time.time()}
+        return {"source": "증권사 잔고 (한국투자증권)", "holdings": holds, "cash": cash, "summary": summary,
+                "kr_holdings": kr_holds, "assets": assets, "at": time.time()}
     except Exception as e:
         return {"source": "증권사 잔고", "holdings": [], "error": f"{type(e).__name__}: {e}"[:200], "at": time.time()}
 
@@ -171,7 +184,8 @@ def account_refresher(stop: threading.Event, every: float = 30) -> None:
                         try:
                             from . import home, core, discover
                             ser = core.series(discover.chart)
-                            home.record_perf(config.load(m).data_dir, (_acct_cache[m].get("summary") or {}).get("total_krw"),
+                            lc_ = config.load(m)
+                            home.record_perf(lc_.data_dir, home.account_total(_acct_cache[m], lc_.usdkrw)["total"],
                                              ser["c"][-1] if ser and ser.get("c") else None)
                         except Exception as e:
                             log.info("성적 기록 실패: %s", e)

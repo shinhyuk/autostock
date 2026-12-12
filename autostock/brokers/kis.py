@@ -528,6 +528,19 @@ class KISDomesticBroker:
         return {"deposit": _num(o.get("dnca_tot_amt")), "d2": _num(o.get("prvs_rcdl_excc_amt")),
                 "stock": _num(o.get("scts_evlu_amt")), "total": _num(o.get("tot_evlu_amt"))}
 
+    def account_assets(self) -> dict:
+        """계좌 전체 자산 (국내주식 + 해외주식 + 원화·외화 예수금, 원화 환산). 투자계좌자산현황조회 CTRP6548R
+        (공식 샘플 examples_llm/domestic_stock/inquire_account_balance, HTS [0891] 계좌 자산비중). 실전 전용."""
+        if self.v == "V":
+            return {}
+        j = self.c.call("GET", "/uapi/domestic-stock/v1/trading/inquire-account-balance", "CTRP6548R",
+                        {"CANO": self.cano, "ACNT_PRDT_CD": self.prdt, "INQR_DVSN_1": "", "BSPR_BF_DT_APLY_YN": ""})
+        o = j.get("output2") or {}
+        o = o[0] if isinstance(o, list) and o else (o if isinstance(o, dict) else {})
+        g = lambda k: _num(o[k]) if o.get(k) not in (None, "") else None   # noqa: E731
+        return {"total": g("tot_asst_amt"), "net": g("nass_tot_amt"), "cash": g("tot_dncl_amt"),
+                "frcr": g("frcr_evlu_tota"), "ovrs_stock": g("ovrs_stck_evlu_amt1")}
+
     def name(self, code: str) -> str:
         """종목코드 → 한글 종목명 (주식기본조회 CTPF1002R). 없는 코드면 빈 문자열."""
         try:
