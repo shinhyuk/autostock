@@ -27,7 +27,7 @@ BASE = {
     "demo": "https://openapivts.koreainvestment.com:29443",
 }
 # SOXL/SOXS는 NYSE Arca 상장 → 시세 코드 AMS, 주문 코드 AMEX
-EXCD_QUOTE = {"SOXL": "AMS", "SOXS": "AMS", "TSM": "NYS"}     # 표에 없으면 나스닥(NAS)
+EXCD_QUOTE = {"SOXL": "AMS", "SOXS": "AMS", "TSM": "NYS", "SGOV": "AMS"}     # 표에 없으면 나스닥(NAS)
 _ORDER_CODE = {"NAS": "NASD", "NYS": "NYSE", "AMS": "AMEX"}
 
 

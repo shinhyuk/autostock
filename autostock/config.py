@@ -100,6 +100,7 @@ class Settings:
     discover_kr_live: bool = False      # 국내 주식 AI 실매매 (예산 = 계좌 원화 주문가능금액 전부) — autostock/discover_kr.py
     discover_kr_max: int = 0            # 국내 동시 보유 최대 종목 수 (0=5)
     discover_live_all_cash: bool = False   # True: AI 예산 = 계좌에서 지금 주문 가능한 돈 전부 (매수 직전 증권사에 확인)
+    core_frac: float = 0.0              # 핵심 ETF 전략(autostock/core.py: QQQ 200일선 + 변동성 맞춤 QQQ~TQQQ, 나머지 SGOV)에 줄 비율. 0=끔
     discover_live_krw: float = 0.0      # AI 발굴 실계좌 예산(원). 0=끔 (autostock/discover.py)
     engine_off: bool = False            # True 면 이 모드의 SOXL/SOXS 매매 엔진을 돌리지 않음 (보유 중이면 청산만 관리)
     start_krw: float = 0.0              # 실계좌에 넣은 돈(원). 있으면 '입금 대비 손익'을 보여줌
@@ -249,6 +250,7 @@ def _build(mode: str, modes: tuple[str, ...]) -> Settings:
         discover_kr_live=_s("DISCOVER_KR_LIVE", "").lower() in ("1", "true", "yes", "on"),
         discover_kr_max=_i("DISCOVER_KR_MAX", 0),
         discover_live_all_cash=_s("DISCOVER_LIVE_ALL_CASH", "").lower() in ("1", "true", "yes", "on"),
+        core_frac=min(max(_f("CORE_FRAC", 0.0), 0.0), 1.0),
         discover_live_per_krw=_f("DISCOVER_LIVE_PER_KRW", 0.0),
         discover_buy_now=_s("DISCOVER_BUY_NOW"),
         discover_live_max=_i("DISCOVER_LIVE_MAX", 0),

@@ -3108,3 +3108,80 @@ def test_news_sell_strict_rules(tmp_path):
     assert calls == [("sell", "OLD", 10)] and "NEW" in b.s["positions"]
     assert dc.NEWS_SELL_CONF == 0.8 and dc.Alert(is_event=False, headline="", why="", confidence=0).sell_confidence == 0
     assert "sell_confidence" in dc.ALERT_SYSTEM
+
+
+def test_core_signal_and_weights():
+    from autostock import core
+    up = [100 * 1.001 ** i for i in range(260)]                        # 조용한 상승 → 변동성 낮음 → 3배 한도
+    s = core.signal(up)
+    assert s["above"] and s["e"] == 3.0 and core.weights(3.0) == {"TQQQ": 1.0, "QQQ": 0.0}
+    down = [100 * 0.999 ** i for i in range(260)]
+    assert core.signal(down)["e"] == 0 and core.weights(0) == {"SGOV": 1.0}
+    assert core.weights(0.5) == {"QQQ": 0.5, "SGOV": 0.5} and core.weights(2.0) == {"TQQQ": 0.5, "QQQ": 0.5}
+    import random
+    random.seed(3)
+    wig = [100.0]
+    for i in range(259):
+        wig.append(wig[-1] * (1.0015 + random.choice((-1, 1)) * 0.02))    # 변동성 약 32%
+    s1 = core.signal(wig)
+    assert s1["above"] and 0.8 < s1["raw"] < 1.4
+    assert core.signal(wig, prev_e=s1["raw"] + 0.2)["e"] == round(s1["raw"] + 0.2, 3)   # 0.3 안쪽 변화는 그대로
+    assert core.signal(up[:100])["e"] == 0                              # 자료 부족
+
+
+def test_core_plan_sells_first_and_only_own():
+    from autostock import core
+    px = {"QQQ": 500.0, "TQQQ": 50.0, "SGOV": 100.0}
+    o = core.plan(10_000, {"SGOV": 1.0}, {"QQQ": 10}, px, power=200)
+    assert o[0] == ("sell", "QQQ", 10) and o[1][0] == "buy" and o[1][1] == "SGOV" and o[1][2] == int(5200 * core.CASH_USE / 100)
+    o = core.plan(10_000, {"TQQQ": 0.5, "QQQ": 0.5}, {}, px, power=3000)     # 돈이 모자라면 같은 비율로 줄여서
+    f = 3000 * core.CASH_USE / 10_000
+    assert o == [("buy", "QQQ", int(10 * f)), ("buy", "TQQQ", int(100 * f))]
+
+
+def test_core_step_once_a_day_and_ai_room(tmp_path):
+    from autostock import core
+    d = str(tmp_path)
+    now = datetime(2026, 12, 14, 15, 52, tzinfo=ET)
+    t = int(now.timestamp())
+    up = [(t - (300 - i) * 86400, 0, 0, 0, 100 * 1.001 ** i, 1) for i in range(300)]
+    def q(sym, rng="5d", interval="5m", prepost=False):
+        if sym == "QQQ" and interval == "1d":
+            return {"meta": {}, "bars": up}
+        p = {"QQQ": up[-1][4], "TQQQ": 50.0, "SGOV": 100.0}[sym]
+        return {"meta": {}, "bars": [(t, p, p, p, p, 1)]}
+    class B:
+        def buying_power(self, sym, px): return 10_000.0
+    sent = []
+    def trader(side, sym, qty, ref):
+        sent.append((side, sym, qty)); return qty, ref
+    assert core.core_step(d, 0.8, datetime(2026, 12, 14, 12, 0, tzinfo=ET), B(), trader, 0.0, q) is None   # 시간 아님
+    r = core.core_step(d, 0.8, now, B(), trader, 2000.0, q)
+    assert r["sig"]["e"] == 3.0 and sent and sent[0][:2] == ("buy", "TQQQ")
+    assert sent[0][2] == int(min(12_000 * 0.8, 10_000 * core.CASH_USE) / 50)
+    assert core.core_step(d, 0.8, now, B(), trader, 2000.0, q) is None      # 하루 한 번
+    st = core.load_state(d)
+    assert st["own"]["TQQQ"] == sent[0][2]
+    # AI 몫: 봇 전체 돈의 20% − AI 보유
+    room = core.ai_room(d, 0.8, ai_value=1000.0, power=500.0)
+    tot = st["own"]["TQQQ"] * 50 + 1000 + 500
+    assert abs(room - max(0, min(500, tot * 0.2 - 1000))) < 1e-6
+    assert core.ai_room(d, 0.0, 1000.0, 500.0) == 500.0                     # 꺼져 있으면 그대로
+
+
+def test_ai_buys_half_in_downtrend(tmp_path):
+    from autostock import discover as dc
+    def run(above):
+        sent = []
+        def trader(side, sym, qty, ref):
+            trader.sent = True; sent.append(qty); return qty, ref
+        trader.account = lambda: {"holdings": [], "open": []}
+        b = dc.Book(str(tmp_path / f"l{above}"), 1400, 1_000_000, dc.ALL_CASH_FRAC, 999, trader, rules=True, atr_fn=lambda s_: 0.05,
+                    cash_fn=lambda s_, p: 10_000.0, regime_fn=lambda: {"above": above})
+        now = datetime(2026, 12, 14, 10, 0, tzinfo=ET)
+        b.s["orders"].append(_live_order("AAA", 10.0, now))
+        t = int(now.timestamp())
+        b.step(now, lambda sym, rng="5d", interval="5m", prepost=False: {"meta": {}, "bars": [(t, 10, 10, 10, 10, 1)]})
+        return sent[0]
+    up, dn = run(True), run(False)
+    assert dn == int(up * dc.DOWN_MULT) or abs(dn - up * dc.DOWN_MULT) <= 1

@@ -260,6 +260,7 @@ DAILY_ORDERS = 8              # 하루 실주문(매수) 최대 횟수 — 잘�
 FULL_MSG = "보유 종목 수가 한도 {m}개에 참 (지금 {n}개) → 자리 나면 삼"
 CASH_USE = 0.97               # 주문 가능 금액 중 실제로 쓰는 비율 (수수료·가격 변동 여유)
 ALL_CASH_FRAC = 0.25          # 계좌 현금 전부 모드: 종목당 기준 = (AI 보유 + 주문 가능 현금)의 25% × 위험·확신도 배수
+DOWN_MULT = 0.5               # 시장 하락 추세(QQQ < 200일선)일 때 AI 종목 금액 배수
 MAX_ONE_FRAC = 0.5             # 실계좌: 한 종목에 예산의 절반 넘게는 안 넣음
 
 
@@ -280,7 +281,7 @@ GONE_CHECKS = 5                  # 장부엔 있는데 계좌에 없다는 확�
 class Book:
     def __init__(self, folder: str, usdkrw: float = 1400.0, start_krw: float = START_KRW, frac: float = POS_FRAC,
                  max_pos: int = MAX_POS, trader=None, rules: bool = False, atr_fn=None, account_fn=None, adopt=(),
-                 reviewer=None, cash_fn=None, market: str = "us"):
+                 reviewer=None, cash_fn=None, market: str = "us", regime_fn=None):
         """trader(side, symbol, qty, ref_price) → (체결 수량, 체결가) 또는 None. 없으면 가상 체결.
         rules=True 면 Claude 가 적은 손절·목표 대신 데이터로 정한 규칙(ATR 첫 손절·추적 손절·60거래일·같은 위험 금액)을 쓴다.
         account_fn() → {"holdings": [{symbol, qty, avg, last}], "open": [{symbol, side, qty, price}]} 실계좌 잔고·미체결.
@@ -295,6 +296,7 @@ class Book:
         self.adopt = [x.strip().upper() for x in adopt if x.strip()]
         self.reviewer = reviewer
         self.market = market            # "us" 또는 "kr" (kr 이면 금액 단위가 원: usdkrw=1 로 만든다)
+        self.regime_fn = regime_fn      # regime_fn() → {"above": QQQ 가 200일선 위?} — 하락 추세면 AI 매수 금액 절반 (12/12 백테스트)
         self.cash_fn = cash_fn          # cash_fn(sym, price) → 지금 주문 가능한 달러. 있으면 예산 = AI 보유 평가액 + 이 돈 (계좌 현금 전부)
         self.lock = threading.Lock()
         os.makedirs(folder, exist_ok=True)
@@ -598,6 +600,13 @@ class Book:
                     entry = o["buy_below"]
                     plan = rule_plan(last, self.atr_fn(sym)) if self.rules else None
                     mult = plan["size_mult"] * conf_mult(o.get("confidence")) if plan else 1.0
+                    if self.regime_fn:                        # 12/12: QQQ 200일선 아래에서 산 급등주는 평균 +2.1% (위에서는 +5.1%) → 절반만
+                        try:
+                            rg = self.regime_fn()
+                        except Exception:
+                            rg = None
+                        if rg and not rg.get("above", True):
+                            mult *= DOWN_MULT
                     amount = min(eq * self.frac * mult, self.s["cash"], self.budget_usd * MAX_ONE_FRAC if self.trader else 1e18)
                     if o.get("all_in"):
                         amount = max(min(self.s["cash"], self.budget_usd if self.trader else 1e18), 0) * o.get("cash_frac", 1.0)
@@ -1209,6 +1218,17 @@ def mark_news_sells(book: "Book", syms, reason: str, now: datetime, tz=None, min
     return got
 
 
+def ai_value(folder: str) -> float:
+    """AI 실계좌 장부 보유 평가액 (달러, 마지막으로 본 가격)."""
+    try:
+        with open(os.path.join(folder, "state.json"), encoding="utf-8") as f:
+            s = json.load(f)
+    except (FileNotFoundError, ValueError):
+        return 0.0
+    px = s.get("prices") or {}
+    return sum(p["qty"] * px.get(k, p["entry"]) for k, p in (s.get("positions") or {}).items())
+
+
 def live_book(live_cfg_fn):
     """실계좌 장부 (예산이 0 이면 None). 한국투자증권 실전 키가 있어야 한다."""
     try:
@@ -1233,9 +1253,20 @@ def live_book(live_cfg_fn):
                 if not code:
                     return None
                 kis.EXCD_QUOTE[sym] = code
-            return broker.buying_power(sym, price)
+            power = broker.buying_power(sym, price)
+            frac = getattr(lc, "core_frac", 0.0) or 0.0
+            if frac > 0 and power is not None:            # 12/12: 핵심 ETF 전략 몫은 남겨 두고 AI 몫만
+                from . import core
+                power = core.ai_room(lc.data_dir, frac, ai_value(os.path.join(lc.data_dir, "discover_live")), power)
+            return power
     return Book(os.path.join(lc.data_dir, "discover_live"), lc.usdkrw, budget, *live_sizing(lc), _live["trader"], rules=True,
-                adopt=adopt, reviewer=lambda sym, pos, last: review_target(lc.model, sym, pos, last), cash_fn=cash_fn)
+                adopt=adopt, reviewer=lambda sym, pos, last: review_target(lc.model, sym, pos, last), cash_fn=cash_fn,
+                regime_fn=_regime)
+
+
+def _regime():
+    from . import core
+    return core.preview(chart)
 
 
 def _kis_broker(lc):
@@ -1352,6 +1383,19 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                             log.info("정리 매도: 판 것 %s, 남은 것 %s %s", r["sold"], r["left"], r["err"])
                 except Exception as e:
                     log.info("정리 매도 실패: %s", e)
+                try:                                          # 12/12: 핵심 ETF 전략 — 하루 한 번 마감 10분 전
+                    lc_ = live_cfg_fn()
+                    if (getattr(lc_, "core_frac", 0) or 0) > 0 and lc_.kis_real.ok and len(lc_.kis_real.account_no) == 8:
+                        from . import core
+                        with LOCK:
+                            if "trader" not in _live:
+                                _live["trader"] = kis_trader(_kis_broker(lc_))
+                            r = core.core_step(lc_.data_dir, lc_.core_frac, now, _kis_broker(lc_), _live["trader"],
+                                               ai_value(os.path.join(lc_.data_dir, "discover_live")), chart)
+                        if r:
+                            log.info("핵심 ETF: %s → %s %s", (r.get("sig") or {}).get("why"), r.get("orders"), r.get("err", ""))
+                except Exception as e:
+                    log.info("핵심 ETF 실패: %s", e)
             if key:
                 try:
                     picks, usage = ask_claude(cfg.model, ctx, max_uses=12)   # 몇십 초~몇 분: 잠금 밖에서

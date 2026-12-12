@@ -781,6 +781,11 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
                + (f"<div class=tot>{val:,.0f}원</div>" if holds else "<div class=tot>0원</div>")
                + (f"<div class='chg {cls(pnl)}'>{won(pnl)} ({pnl / base * 100:+.1f}%)</div>" if base > 0 else "")
                + (f"<div class=row2>{''.join(extra)}</div>" if extra else "") + "</section>")
+    try:                                              # 12/12: 핵심 ETF 전략 카드
+        from . import core
+        out.append(core.card_html(lc.data_dir, getattr(lc, "core_frac", 0.0) or 0.0, discover.chart, e))
+    except Exception as ex:
+        out.append(f"<section class=card><div class=s>핵심 ETF 전략 표시 실패: {e(str(ex))[:100]}</div></section>")
 
     # 보유: 종목마다 (왼쪽 이름·수량, 오른쪽 평가금액·손익) + 산 값 → 지금. AI 가 관리하는 종목은 손절(익절)선·목표를 막대와 함께
     usd = lambda v: f"${v:,.2f}"                      # noqa: E731
