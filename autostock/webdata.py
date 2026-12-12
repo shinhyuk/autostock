@@ -167,6 +167,14 @@ def account_refresher(stop: threading.Event, every: float = 30) -> None:
             for m in base.modes:
                 if m != "paper":
                     _acct_cache[m] = _fetch_account(config.load(m), m)
+                    if m == "live":                       # 12/12: 홈 '실제 vs 예상' 성적용 — 하루 한 줄(그날 마지막 총자산)
+                        try:
+                            from . import home, core, discover
+                            ser = core.series(discover.chart)
+                            home.record_perf(config.load(m).data_dir, (_acct_cache[m].get("summary") or {}).get("total_krw"),
+                                             ser["c"][-1] if ser and ser.get("c") else None)
+                        except Exception as e:
+                            log.info("성적 기록 실패: %s", e)
         except Exception as e:
             log.warning("잔고 갱신 실패: %s", e)
         stop.wait(every)

@@ -38,7 +38,7 @@ nav.tabs a.on{background:var(--card);color:var(--fg);box-shadow:0 1px 3px rgba(0
 .hero .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:14px}
 .hero .chips span{font-size:12.5px;padding:5px 10px;border-radius:999px;background:var(--track);color:var(--mut)}.hero .chips b{color:var(--fg);font-weight:700}
 .up{color:var(--up)}.dn{color:var(--dn)}.mut{color:var(--mut)}
-.mode{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:700;padding:4px 10px;border-radius:999px}
+.mode{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;flex:none;font-size:12.5px;font-weight:700;padding:4px 10px;border-radius:999px}
 .mode::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
 .mode.atk{color:var(--core);background:color-mix(in srgb,var(--core) 13%,transparent)}
 .mode.def{color:var(--warn);background:color-mix(in srgb,var(--warn) 14%,transparent)}
@@ -76,6 +76,8 @@ nav.tabs a.on{background:var(--card);color:var(--fg);box-shadow:0 1px 3px rgba(0
 .beats{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12.5px;color:var(--mut)}.beats span::before{content:"●";margin-right:5px;color:var(--ok)}
 .beats span.bad::before{color:var(--up)}
 .more{display:block;text-align:center;font-size:13px;color:var(--mut);text-decoration:none;margin-top:10px}
+.pf .r .v{text-align:right}.pf .r .v small{display:block;margin:1px 0 0;font-size:11.5px}.pf .r .k{white-space:nowrap}
+.why.sm{font-size:12.5px;line-height:1.55}
 h2.sec{font-size:13px;color:var(--mut);font-weight:700;margin:22px 4px 8px}
 """
 
@@ -146,6 +148,10 @@ def render_home(lc, cache: dict, ai_state: dict, quote_fn, activity: list[dict],
                + (f"<span>달러 <b class=num>${summ['usd_cash']:,.0f}</b></span>" if summ.get("usd_cash") is not None else "")
                + (f"<span>원화 <b class=num>{summ['cash_krw'] / 1e4:,.0f}만</b></span>" if summ.get("cash_krw") is not None else "")
                + f"<span>환율 <b class=num>{fx:,.0f}</b></span></div></section>")
+
+    # ── 성적: 실제 vs 예상
+    ser0 = core.series(quote_fn)
+    out.append(perf_card(lc.data_dir, summ.get("total_krw"), ser0["c"][-1] if ser0 and ser0.get("c") else None, now))
 
     # ── 지금 전략
     sig = core.preview(quote_fn) or cst.get("sig") or {}
@@ -241,3 +247,111 @@ def render_home(lc, cache: dict, ai_state: dict, quote_fn, activity: list[dict],
     out.append(f"<h2 class=sec>봇 상태</h2><section class=card style='padding:14px 18px'><div class=beats>{beats}</div></section>")
     return "".join(out)
 
+
+
+# ── 성적: 실제 vs 예상 (12/12 사용자) ─────────────────────────
+EXP_LO, EXP_MID, EXP_HI = 0.10, 0.12, 0.14      # 예상 연 수익 (백테스트 13.8% 를 보수적으로 낮춘 범위)
+
+
+def perf_path(data_dir: str) -> str:
+    return os.path.join(data_dir, "perf.json")
+
+
+def load_perf(data_dir: str) -> dict:
+    try:
+        with open(perf_path(data_dir), encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def record_perf(data_dir: str, total_krw: float | None, qqq: float | None = None, now: datetime | None = None) -> dict | None:
+    """계좌 총자산을 하루 한 줄로 남긴다 (그날 마지막 값). 처음 기록한 날이 '시작'."""
+    if not total_krw or total_krw <= 0:
+        return None
+    now = (now or datetime.now(KST)).astimezone(KST)
+    day = now.date().isoformat()
+    p = load_perf(data_dir)
+    if not p.get("start"):
+        p["start"] = {"day": day, "krw": total_krw, "qqq": qqq}
+    elif qqq and not p["start"].get("qqq"):
+        p["start"]["qqq"] = qqq
+    p.setdefault("days", {})[day] = {"krw": total_krw, "qqq": qqq}
+    os.makedirs(data_dir, exist_ok=True)
+    tmp = perf_path(data_dir) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(p, f)
+    os.replace(tmp, perf_path(data_dir))
+    return p
+
+
+def _perf_chart(start_day, days: list[tuple], horizon: int) -> str:
+    """실제 총자산(실선)과 예상 범위(연 10~14%, 칠한 띠). x = 시작부터 날짜."""
+    from datetime import date
+    d0 = date.fromisoformat(start_day)
+    v0 = days[0][1]
+    W, H, P = 320, 130, 6
+    pts = [((date.fromisoformat(d) - d0).days, v) for d, v in days]
+    X = max(horizon, pts[-1][0], 1)
+    band_hi = [v0 * (1 + EXP_HI) ** (x / 365) for x in range(0, X + 1, max(1, X // 40))]
+    allv = [v for _, v in pts] + band_hi + [v0 * 0.9]
+    lo, hi = min(allv), max(allv)
+    sx = lambda x: P + x * (W - 2 * P) / X                                   # noqa: E731
+    sy = lambda v: P + (hi - v) * (H - 2 * P - 12) / max(hi - lo, 1)          # noqa: E731
+    xs = list(range(0, X + 1, max(1, X // 40))) + [X]
+    up = " ".join(f"{sx(x):.1f},{sy(v0 * (1 + EXP_HI) ** (x / 365)):.1f}" for x in xs)
+    dn = " ".join(f"{sx(x):.1f},{sy(v0 * (1 + EXP_LO) ** (x / 365)):.1f}" for x in reversed(xs))
+    mid = " ".join(f"{sx(x):.1f},{sy(v0 * (1 + EXP_MID) ** (x / 365)):.1f}" for x in xs)
+    act = " ".join(f"{sx(x):.1f},{sy(v):.1f}" for x, v in pts)
+    lx, lv = pts[-1]
+    return (f"<svg class=spark viewBox='0 0 {W} {H}' role=img aria-label='실제 총자산과 예상 범위'>"
+            f"<polygon points='{up} {dn}' fill='var(--core)' opacity='.14'/>"
+            f"<polyline points='{mid}' fill=none stroke='var(--core)' stroke-width='1.2' stroke-dasharray='4 4'/>"
+            f"<polyline points='{act}' fill=none stroke='var(--fg)' stroke-width='2' stroke-linejoin=round/>"
+            f"<circle cx='{sx(lx):.1f}' cy='{sy(lv):.1f}' r='3.5' fill='var(--fg)'/>"
+            f"<text x='{P}' y='{H - 1}'>{d0:%m/%d} 시작</text><text x='{W - P}' y='{H - 1}' text-anchor=end>+{X}일</text></svg>")
+
+
+def perf_card(data_dir: str, total_now: float | None, qqq_now: float | None, now: datetime | None = None) -> str:
+    from datetime import date
+    now = (now or datetime.now(KST)).astimezone(KST)
+    p = load_perf(data_dir)
+    st = p.get("start")
+    if not st or not total_now:
+        return ("<h2 class=sec>성적</h2><section class=card><div class=why>오늘부터 매일 총자산을 기록해 실제 성적과 예상치를 비교합니다.</div></section>")
+    n = max(0, (now.date() - date.fromisoformat(st["day"])).days)
+    v0 = st["krw"]
+    act = total_now / v0 - 1
+    e_lo, e_mid, e_hi = ((1 + r) ** (n / 365) - 1 for r in (EXP_LO, EXP_MID, EXP_HI))
+    q = (qqq_now / st["qqq"] - 1) if qqq_now and st.get("qqq") else None
+    cls = "up" if act > 0 else "dn" if act < 0 else "mut"
+    if n < 1:
+        verdict = "오늘 시작 — 내일부터 비교됩니다"
+    elif act >= e_hi:
+        verdict = "예상보다 좋음"
+    elif act >= e_lo:
+        verdict = "예상 범위 안"
+    else:
+        verdict = "예상보다 낮음"
+    days = sorted((d, x["krw"]) for d, x in (p.get("days") or {}).items() if x.get("krw"))
+    if not days or days[0][0] != st["day"]:
+        days = [(st["day"], v0)] + days
+    chart = _perf_chart(st["day"], days, horizon=max(90, n + 30))
+    rows = [("실제", f"{act * 100:+.2f}%", f"{v0 / 1e4:,.0f}만 → {total_now / 1e4:,.0f}만원 ({total_now - v0:+,.0f}원)", cls),
+            ("예상", f"{e_lo * 100:+.2f}% ~ {e_hi * 100:+.2f}%", f"{v0 * e_lo:+,.0f} ~ {v0 * e_hi:+,.0f}원", "mut")]
+    if q is not None:
+        rows.append(("참고: 나스닥(QQQ)", f"{q * 100:+.2f}%", "같은 기간", "mut"))
+    table = "".join(f"<div class=r><span class=k>{k}</span><span class='v num {c}'>{a}<small>{b}</small></span></div>" for k, a, b, c in rows)
+    proj = "".join(f"<div><div class=k>{y}년 뒤</div><div class='v num'>{total_now * (1 + EXP_MID) ** y / 1e4:,.0f}만</div>"
+                   f"<div class=k style='margin-top:2px'>{total_now * (1 + EXP_LO) ** y / 1e4:,.0f}~{total_now * (1 + EXP_HI) ** y / 1e4:,.0f}만</div></div>"
+                   for y in (1, 3, 5))
+    note = (f"아직 {n}일째라 운의 영향이 큽니다. 몇 달은 지나야 비교가 의미 있어요." if n < 90 else
+            f"연으로 환산하면 {((1 + act) ** (365 / n) - 1) * 100:+.1f}% (예상 {EXP_LO * 100:.0f}~{EXP_HI * 100:.0f}%)")
+    return ("<h2 class=sec>성적 · 실제 vs 예상</h2><section class=card>"
+            f"<div class=lab><span>{st['day'][5:].replace('-', '/')} 시작 · {n}일째</span>"
+            f"<span class='mode {'atk' if verdict.startswith('예상보다 좋') or verdict == '예상 범위 안' else 'def' if n else 'off'}'>{verdict}</span></div>"
+            + chart + "<div class=leg><span><i></i>실제 총자산</span><span><i class=d style='border-color:var(--core)'></i>예상 (연 12%, 띠는 10~14%)</span></div>"
+            f"<div class='rows pf'>{table}</div>"
+            f"<div class=lab style='margin-top:14px'><span>지금 금액에서 연 12%로 간다면</span></div><div class=hk>{proj}</div>"
+            f"<div class='why sm' style='margin-top:10px'>{note} 예상치는 백테스트(2001~2026, 연 +13.8%)를 보수적으로 낮춘 값이며, "
+            "나쁜 해에는 -30% 안팎, 중간 최대 -45%까지 빠질 수 있습니다. 입금·출금이 있으면 그만큼 성적이 틀어집니다.</div></section>")

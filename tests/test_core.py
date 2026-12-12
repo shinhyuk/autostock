@@ -3209,3 +3209,21 @@ def test_core_all_stops_ai_buys(tmp_path):
     b.step(now, lambda sym, rng="5d", interval="5m", prepost=False: {"meta": {}, "bars": [(t, 10, 10, 10, 10, 1)]})
     assert not sent and b.s["orders"][0]["err"] == dc.CORE_ALL_MSG
     assert dc.all_in_order(b, "SOXL", 0.9, "x", now) == dc.CORE_ALL_MSG
+
+
+def test_home_perf_actual_vs_expected(tmp_path):
+    from autostock import home
+    d = str(tmp_path)
+    t0 = datetime(2026, 12, 12, 13, 0, tzinfo=home.KST)
+    assert home.record_perf(d, None) is None
+    home.record_perf(d, 10_000_000, 640.0, t0)
+    home.record_perf(d, 10_050_000, 645.0, t0 + timedelta(hours=3))           # 같은 날은 마지막 값으로
+    p = home.load_perf(d)
+    assert p["start"]["krw"] == 10_000_000 and p["days"]["2026-12-12"]["krw"] == 10_050_000
+    home.record_perf(d, 10_200_000, 650.0, t0 + timedelta(days=60))
+    h = home.perf_card(d, 10_200_000, 650.0, t0 + timedelta(days=60))
+    assert "60일째" in h and "+2.00%" in h and "예상 범위 안" in h and "참고: 나스닥(QQQ)" in h and "+1.56%" in h
+    lo = (1.10 ** (60 / 365) - 1) * 100
+    assert f"+{lo:.2f}%" in h and "1년 뒤" in h and "<svg" in h
+    assert "예상보다 낮음" in home.perf_card(d, 9_500_000, 650.0, t0 + timedelta(days=60))
+    assert "오늘부터" in home.perf_card(str(tmp_path / "none"), 1e7, None)
