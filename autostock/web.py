@@ -722,7 +722,7 @@ fetch(u,{cache:'no-store'}).then(r=>r.ok?r.text():null).then(t=>{if(!t)return;co
 if(m)document.querySelector('main').replaceWith(m)}).catch(()=>{})})()</script>"""
 
 
-def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", refresh: bool = False) -> str:
+def render_ai(cfg, token: str, now: datetime | None = None, view: str = "home", refresh: bool = False) -> str:
     """메인 화면: 계좌 · 보유(산 값 → 지금 → 목표·손절) · 주문 중 · 판 것 · 최근 추천 · 추천 성적 · 장기 후보. 설명 글은 최소."""
     from . import discover
     e = html.escape
@@ -781,11 +781,6 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
                + (f"<div class=tot>{val:,.0f}원</div>" if holds else "<div class=tot>0원</div>")
                + (f"<div class='chg {cls(pnl)}'>{won(pnl)} ({pnl / base * 100:+.1f}%)</div>" if base > 0 else "")
                + (f"<div class=row2>{''.join(extra)}</div>" if extra else "") + "</section>")
-    try:                                              # 12/12: 핵심 ETF 전략 카드
-        from . import core
-        out.append(core.card_html(lc.data_dir, getattr(lc, "core_frac", 0.0) or 0.0, discover.chart, e))
-    except Exception as ex:
-        out.append(f"<section class=card><div class=s>핵심 ETF 전략 표시 실패: {e(str(ex))[:100]}</div></section>")
 
     # 보유: 종목마다 (왼쪽 이름·수량, 오른쪽 평가금액·손익) + 산 값 → 지금. AI 가 관리하는 종목은 손절(익절)선·목표를 막대와 함께
     usd = lambda v: f"${v:,.2f}"                      # noqa: E731
@@ -876,7 +871,14 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
     u2, n2 = discover.month_cost(os.path.join(cfg.data_dir, "discover_kr"), cfg.model)   # 국내 추천도 합산
     usd, n = usd + u2, n + n2
     pk.append(f"<div class=note style='text-align:center;margin-top:20px'>Claude 사용료 이번 달 약 ${usd:.2f} ({usd * fx:,.0f}원) · {n}회</div>")
-    view = view if view in ("picks", "log") else "me"
+    view = view if view in ("picks", "log", "me") else "home"
+    if view == "home":                                # 12/12 사용자: 페이지 전면 교체 → 새 첫 화면
+        from . import home
+        try:
+            pk = [home.render_home(lc, cache, st, discover.chart, activity_log(cfg.data_dir, 30), now)]
+        except Exception as ex:
+            log.exception("홈 화면 오류")
+            pk = [f"<section class=card>홈 화면을 만들다 오류가 났어요: {e(type(ex).__name__)}: {e(str(ex))[:200]}</section>"]
     if view == "log":
         try:
             pk = [render_log(cfg, token)]
@@ -890,15 +892,16 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "me", re
         krh = ""
     if view == "me":
         out.insert(1, krh)
+    from .home import HOME_CSS
     nav = "".join(f"<a{' class=on' if v == view else ''} href='/?k={e(token)}&view={v}'>{t}</a>"
-                  for v, t in (("me", "내 현황"), ("picks", "AI 추천"), ("log", "기록")))
-    nxt = discover.next_run_kst(now.astimezone(ET))
+                  for v, t in (("home", "홈"), ("me", "보유"), ("picks", "AI"), ("log", "기록")))
     return ("<!doctype html><html lang=ko><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-            "<meta http-equiv=refresh content=120><meta name=referrer content=no-referrer><title>AI 투자</title>"
-            f"<style>{CSS}{AI_CSS}{DEC_CSS}</style><main><header><h1>AI 투자</h1><span class=pill>{now:%m/%d %H:%M}"
-            + (f" · 다음 추천 {nxt:%H:%M}" if nxt else "") + "</span></header>"
-            + f"<nav>{nav}</nav>" + "".join(out if view == "me" else pk) + "</main>"
-            + (REFRESH_JS if refresh and view == "me" else ""))
+            "<meta name=color-scheme content='light dark'><meta http-equiv=refresh content=120><meta name=referrer content=no-referrer>"
+            "<title>오토스탁</title>"
+            f"<style>{CSS}{AI_CSS}{DEC_CSS}{HOME_CSS}</style><main><header class=top><span class=brand>오토<i>스탁</i></span>"
+            f"<span class=when>{now:%m/%d %H:%M}</span></header>"
+            + f"<nav class=tabs>{nav}</nav>" + "".join(out if view == "me" else pk) + "</main>"
+            + (REFRESH_JS if refresh and view in ("me", "home") else ""))
 
 
 def _tail(path: str, n: int = 400) -> list[dict]:
@@ -1675,8 +1678,8 @@ def make_handler(token: str):
                 mode = cfg.mode
             cfg = config.load("paper" if mode in ("ext", "board", "ai") else mode)   # 탭마다 그 모드의 자금·종목 설정으로 보여준다
             if u.path == "/":                              # 어떤 주소(예전 mode=paper 등)로 와도 새 화면: 내 현황 / AI 추천
-                view = q.get("view", ["me"])[0]
-                ev = webdata.refresh_async("live") if view == "me" else None   # 잔고는 뒤에서 새로 받고, 화면은 바로 보냄
+                view = q.get("view", ["home"])[0]
+                ev = webdata.refresh_async("live") if view in ("me", "home") else None   # 잔고는 뒤에서 새로 받고, 화면은 바로 보냄
                 if ev is not None and q.get("wait"):
                     ev.wait(8)                                # 화면이 뒤이어 부른 요청: 새 잔고를 조금 기다렸다가
                     ev = None
