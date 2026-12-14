@@ -623,12 +623,16 @@ class Book:
                         except Exception as ex:
                             power, o["err"] = None, f"주문 가능 금액 조회 실패: {ex}"[:120]
                         if not power or power <= 0:
+                            raw, fr = getattr(self.cash_fn, "raw", None), getattr(self.cash_fn, "frac", 0.0)
+                            why = (f"AI 몫 {(1 - fr) * 100:.0f}% 다 씀 · 남은 달러는 핵심 ETF 몫" if raw and raw > 0 and fr > 0
+                                   else "주문 가능한 돈 없음")    # 12/14 사용자: '돈 없음'이 무슨 말인지 헷갈림 → 둘을 구분
                             if not o.get("err"):
-                                self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "block", "symbol": sym, "why": "주문 가능한 돈 없음"})
-                            o["err"] = o.get("err") or "주문 가능한 돈 없음"
+                                self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "block", "symbol": sym, "why": why})
+                            if o.get("err") in (None, "", "주문 가능한 돈 없음") or str(o.get("err", "")).startswith("AI 몫"):
+                                o["err"] = why
                             o["tried"] = time.time()
                             continue
-                        if o.get("err") == "주문 가능한 돈 없음" or str(o.get("err", "")).startswith("주문 가능 금액 조회 실패"):
+                        if o.get("err") == "주문 가능한 돈 없음" or str(o.get("err", "")).startswith(("주문 가능 금액 조회 실패", "AI 몫")):
                             o.pop("err", None)                # 돈이 생겼으면 화면의 '돈 없음' 표시를 지움
                         cap = sum(p_["qty"] * prices.get(s_, self.s.get("prices", {}).get(s_, p_["entry"]))
                                   for s_, p_ in self.s["positions"].items()) + power
@@ -1261,10 +1265,12 @@ def live_book(live_cfg_fn):
                     return None
                 kis.EXCD_QUOTE[sym] = code
             power = broker.buying_power(sym, price)
+            cash_fn.raw, cash_fn.frac = power, 0.0
             frac = getattr(lc, "core_frac", 0.0) or 0.0
             if frac > 0 and power is not None:            # 12/12: 핵심 ETF 전략 몫은 남겨 두고 AI 몫만
                 from . import core
                 power = core.ai_room(lc.data_dir, frac, ai_value(os.path.join(lc.data_dir, "discover_live")), power)
+                cash_fn.frac = frac
             return power
     return Book(os.path.join(lc.data_dir, "discover_live"), lc.usdkrw, budget, *live_sizing(lc), _live["trader"], rules=True,
                 adopt=adopt, reviewer=lambda sym, pos, last: review_target(lc.model, sym, pos, last), cash_fn=cash_fn,
