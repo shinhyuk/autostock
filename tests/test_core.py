@@ -2514,8 +2514,8 @@ def test_target_review_hold_half_all(tmp_path):
 def test_conf_mult_and_one_stock_cap():
     from autostock import discover as dc
     assert dc.conf_mult(0.6) == 0.7 and dc.conf_mult(0.75) == 1.0 and dc.conf_mult(0.95) == 1.4 and dc.conf_mult(None) == 1.0
-    # 기준 30만원 × 최대 배수(1.5 × 1.4) = 63만원 → 한 종목 상한 50만원
-    assert 300_000 * 1.5 * 1.4 * dc.MAX_ONE_FRAC / 300_000 > 0 and 1_000_000 * dc.MAX_ONE_FRAC == 500_000
+    # 12/17 사용자: 종목별 상한 없음 → 예산 전부까지
+    assert dc.MAX_ONE_FRAC == 1.0 and dc.DOWN_MULT == 1.0 and dc.ALL_CASH_FRAC == 0.5
 
 
 def test_all_cash_mode_sizes_from_buying_power(tmp_path):
@@ -2537,8 +2537,8 @@ def test_all_cash_mode_sizes_from_buying_power(tmp_path):
                               "expires": "2099-01-01T00:00:00+00:00", "thesis": "t", "theme": "t", "confidence": .75})
         b.step(now, quote)
         return b
-    calls.clear(); mk("big", 20_000)                 # 장부 예산(약 $714)보다 훨씬 큰 주문 가능 금액 → 그 25% = $5000 → 500주
-    assert calls == [("buy", "AAA", 500)]
+    calls.clear(); mk("big", 20_000)                 # 장부 예산(약 $714)보다 훨씬 큰 주문 가능 금액 → 그 50% = $10000 → 1000주
+    assert calls == [("buy", "AAA", 1000)]
     calls.clear(); b = mk("none", 0)                 # 주문 가능 금액 없음 → 안 삼
     assert calls == [] and b.s["orders"][0]["err"]
 
@@ -2592,7 +2592,7 @@ def test_kr_live_book_buys_with_won_cash_and_sells(tmp_path):
                           "expires": "2099-01-01T00:00:00+00:00", "thesis": "t", "theme": "t", "confidence": .75})
     b.step(now, quote)
     # 주문 가능 1,000만원 → 25% × 위험 배수(18%/15%=1.2) = 300만원 → 60주
-    assert calls[0][:2] == ("buy", "123456") and calls[0][2] in (59, 60) and b.s["positions"]["123456"]["entry"] == 50_000
+    assert calls[0][:2] == ("buy", "123456") and calls[0][2] in (119, 120) and b.s["positions"]["123456"]["entry"] == 50_000
     assert b.s["sent"][0]["ts"].startswith("2026-12-07")                       # 한국 날짜로 기록
     hold.append({"symbol": "123456", "qty": calls[0][2], "avg": 50_000, "last": 40_000})
     calls.clear(); px["v"] = 40_000
@@ -3251,3 +3251,18 @@ def test_home_total_includes_kr_and_parts_add_up(tmp_path):
         json.dump({"start": {"day": "2026-12-12", "krw": 5_000_000}, "days": {}}, f)
     p = home.record_perf(d, 5_700_000, 640.0, datetime(2026, 12, 12, 20, 0, tzinfo=home.KST))
     assert p["basis"] == home.PERF_BASIS and p["start"]["krw"] == 5_700_000
+
+
+
+def test_core_zero_unwinds_own_holdings(tmp_path):
+    """12/17 사용자: 핵심 0% → 핵심이 산 SGOV 는 정규장에 다 팔고, 장 밖에서는 기다림."""
+    from autostock import core, market_hours
+    d = str(tmp_path)
+    core.save_state(d, {"own": {"SGOV": 10}})
+    sold = []
+    tr = lambda side, sym, q, ref: sold.append((side, sym, q)) or (q, ref)   # noqa: E731
+    qf = lambda s, r="1d", i="5m": {"bars": [(0, 100, 100, 100, 100.5, 1)]}   # noqa: E731
+    assert core.core_step(d, 0.0, datetime(2026, 12, 17, 8, 0, tzinfo=market_hours.ET), None, tr, 0, qf) is None
+    r = core.core_step(d, 0.0, datetime(2026, 12, 17, 11, 0, tzinfo=market_hours.ET), None, tr, 0, qf)
+    assert sold == [("sell", "SGOV", 10)] and r["unwind"] and core.load_state(d)["own"] == {}
+    assert core.core_step(d, 0.0, datetime(2026, 12, 17, 11, 10, tzinfo=market_hours.ET), None, tr, 0, qf) is None

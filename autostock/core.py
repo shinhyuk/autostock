@@ -149,7 +149,9 @@ def due(now_et: datetime, st: dict) -> bool:
 def core_step(data_dir: str, frac: float, now_et: datetime, broker, trader, ai_value: float, quote_fn) -> dict | None:
     """하루 한 번(15:50~15:58 ET): 신호 → 목표 비중 → 이 전략 몫 금액 → 주문. trader(side, sym, qty, ref) → (수량, 가격) 또는 None."""
     st = load_state(data_dir)
-    if frac <= 0 or not due(now_et, st):
+    if frac <= 0:                                      # 12/17 사용자: 핵심 0% → 이 전략이 산 것(SGOV 등)은 정규장에 바로 다 팔아 AI 에 돌려줌
+        return _unwind(data_dir, st, now_et, trader, quote_fn)
+    if not due(now_et, st):
         return None
     closes = daily_closes(quote_fn)
     if not closes:
@@ -183,6 +185,33 @@ def core_step(data_dir: str, frac: float, now_et: datetime, broker, trader, ai_v
               px=px, core_usd=round(core_usd, 2), at=time.time(), err=err)
     save_state(data_dir, st)
     row = {"ts": now_et.isoformat(), "sig": sig, "w": w, "core_usd": round(core_usd, 2), "orders": done, "err": err}
+    _log(data_dir, row)
+    return row
+
+
+def _unwind(data_dir: str, st: dict, now_et: datetime, trader, quote_fn) -> dict | None:
+    own = {k: v for k, v in (st.get("own") or {}).items() if v > 0}
+    t = (now_et.hour, now_et.minute)
+    if not own or not market_hours.trading_day(now_et.date()) or not ((9, 35) <= t <= RUN_TO):
+        return None
+    if time.time() - st.get("unwind_try", 0) < 300:
+        return None
+    done, err = [], ""
+    for sym, q in sorted(own.items()):
+        d = quote_fn(sym, "1d", "5m")
+        ref = d["bars"][-1][4] if d and d["bars"] else None
+        if not ref:
+            continue
+        try:
+            got = trader("sell", sym, int(q), ref)
+        except Exception as e:
+            got, err = None, f"{sym}: {type(e).__name__}: {e}"[:160]
+        if got:
+            own[sym] = own.get(sym, 0) - got[0]
+            done.append({"side": "sell", "symbol": sym, "qty": got[0], "price": got[1]})
+    st.update(own={k: v for k, v in own.items() if v > 0}, unwind_try=time.time(), err=err, at=time.time())
+    save_state(data_dir, st)
+    row = {"ts": now_et.isoformat(), "unwind": True, "orders": done, "err": err}
     _log(data_dir, row)
     return row
 

@@ -92,7 +92,8 @@ SYSTEM = """\
 - 비상장 유명 기업(예: 뉴럴링크, 앤트로픽, 오픈AI, 스페이스X)과 거래·협력·납품하는 상장사, 또는 같은 사업을 하는 작은 상장사
 - 최근 1년 안에 상장한 기업 중 사업이 빠르게 크는 곳
 - 새로 뜨는 테마(뇌-컴퓨터 인터페이스, AI 인프라·전력, 우주, 양자, 원전·SMR, 로봇 등)의 초기 수혜주
-- 이미 시가총액이 매우 큰 유명 기업(엔비디아·애플 등)과 레버리지 ETF, 장외(OTC) 종목은 제외
+- 대형주(브로드컴·엔비디아·마이크론 등)도 뚜렷한 재료(실적·수주·신제품·가이던스 상향)가 있으면 후보로 고르세요 (12/17 사용자)
+- 레버리지 ETF, 장외(OTC) 종목은 제외
 - 예외: 시장·업종 전체에 분명한 악재가 보이면 후보 하나를 인버스 상품으로 할 수 있음 (최대 5일 보유). 쓸 수 있는 것만:
   {INV}
 
@@ -259,10 +260,10 @@ def rule_plan(entry: float, a: float | None) -> dict:
 DAILY_ORDERS = 8              # 하루 실주문(매수) 최대 횟수 — 잘못된 반복 매수를 막는 안전장치 (12/4 사고 뒤)
 FULL_MSG = "보유 종목 수가 한도 {m}개에 참 (지금 {n}개) → 자리 나면 삼"
 CASH_USE = 0.97               # 주문 가능 금액 중 실제로 쓰는 비율 (수수료·가격 변동 여유)
-ALL_CASH_FRAC = 0.25          # 계좌 현금 전부 모드: 종목당 기준 = (AI 보유 + 주문 가능 현금)의 25% × 위험·확신도 배수
+ALL_CASH_FRAC = 0.5           # 계좌 현금 전부 모드: 종목당 기준 = (AI 보유 + 주문 가능 현금)의 50% × 위험·확신도 배수 (12/17 사용자: 더 크게, 0.25 → 0.5)
 CORE_ALL_MSG = "핵심 ETF 전략이 돈 100% 사용 → AI 새 매수 안 함"
-DOWN_MULT = 0.5               # 시장 하락 추세(QQQ < 200일선)일 때 AI 종목 금액 배수
-MAX_ONE_FRAC = 0.5             # 실계좌: 한 종목에 예산의 절반 넘게는 안 넣음
+DOWN_MULT = 1.0               # 시장 하락 추세(QQQ < 200일선)일 때 AI 종목 금액 배수 (12/17 사용자: 줄이지 말 것, 0.5 → 1.0)
+MAX_ONE_FRAC = 1.0             # 실계좌: 한 종목 상한 (12/17 사용자: 종목별 제한 없이 → 0.5 → 1.0)
 
 
 def conf_mult(c) -> float:
@@ -1399,8 +1400,9 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                     log.info("정리 매도 실패: %s", e)
                 try:                                          # 12/12: 핵심 ETF 전략 — 하루 한 번 마감 10분 전
                     lc_ = live_cfg_fn()
-                    if (getattr(lc_, "core_frac", 0) or 0) > 0 and lc_.kis_real.ok and len(lc_.kis_real.account_no) == 8:
-                        from . import core
+                    from . import core
+                    if (((getattr(lc_, "core_frac", 0) or 0) > 0 or core.load_state(lc_.data_dir).get("own"))
+                            and lc_.kis_real.ok and len(lc_.kis_real.account_no) == 8):
                         with LOCK:
                             if "trader" not in _live:
                                 _live["trader"] = kis_trader(_kis_broker(lc_))
