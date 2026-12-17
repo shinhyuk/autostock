@@ -2089,7 +2089,7 @@ def test_ai_tab_shows_live_holdings_with_prices(tmp_path, monkeypatch):
     from autostock import webdata
     monkeypatch.setattr(webdata, "_acct_cache", {})
     page = web.render_ai(dataclasses.replace(lc, mode="paper"), "t", view="me")                 # 잔고를 아직 못 받음 → AI 장부로
-    assert "<div class=tot>154,000원</div>" in page and "+14,000원 (+10.0%)" in page and "10주 · ABCD" in page
+    assert "잔고를 불러오는 중" in page and "$110.00" in page and "154,000원" in page and "+$10.00 (+10.0%)" in page and "10주 · ABCD" in page
     assert "산 값 <b>$10.00</b> → 지금 <b class=up>$11.00</b>" in page
     assert "손절 $9.00 (-10.0%)" in page and "목표 $13.00 (+30.0%)" in page and "익절선 $" not in page
     # 증권사 잔고가 있으면 계좌 전체를 토스처럼: 큰 금액 순, 이름·수량 / 평가금액·손익. AI 가 맡은 종목만 손절선 표시
@@ -2098,9 +2098,11 @@ def test_ai_tab_shows_live_holdings_with_prices(tmp_path, monkeypatch):
         {"symbol": "FTNT", "name": "포티넷", "qty": 30, "avg": 140.0, "last": 150.0, "value": 4500.0, "pnl": 300.0, "pnl_pct": 7.14}],
         "summary": {"usd_rate": 1400.0, "total_krw": 9_000_000, "cash_krw": 1_000_000}}})
     page = web.render_ai(dataclasses.replace(lc, mode="paper"), "t", view="me")
-    assert "<div class=tot>6,454,000원</div>" in page and "+434,000원 (+7.2%)" in page and "<h2>보유 2</h2>" in page
-    assert page.index("포티넷") < page.index("에이비") and "6,300,000원" in page and "+420,000원 (+7.1%)" in page
-    assert page.count("<span class='bd buy'>AI</span>") == 1 and "총자산 <b>900만</b>" in page
+    # 12/17 사용자: 계좌 총자산(홈과 같은 값) → 미국(달러 먼저, 원화 아래) → 국내 → 주문 → 매매
+    assert "<div class=tot>9,000,000원</div>" in page and "보유 주식 평가손익 +434,000원 (+7.2%)" in page
+    assert "<h2>미국 주식 2<span class=h2r>$4,610.00 · 6,454,000원</span></h2>" in page
+    assert page.index("포티넷") < page.index("에이비") and "$4,500.00" in page and "+$300.00 (+7.1%)" in page and "6,300,000원" in page
+    assert page.count("<span class='bd buy'>AI</span>") == 1 and "30주 · FTNT · 직접" in page
     assert "산 값 <b>$140.00</b> → 지금 <b class=up>$150.00</b>" in page                    # 직접 산 종목도 산 값·지금 가격
     book.s["positions"]["ABCD"]["stop"] = 10.5; book.save()                                  # 값이 올라 손절선이 산 값 위로 → 익절선
     page = web.render_ai(dataclasses.replace(lc, mode="paper"), "t", view="me")
@@ -2367,7 +2369,7 @@ def test_every_page_address_opens_new_screen_with_two_tabs(tmp_path, monkeypatch
     home = web.render_ai(cfg, "t")                                             # 12/12: 첫 화면 = 새 홈
     assert "지금 전략" in home and "돈 배분" in home and "총자산" in home and "봇 상태" in home and "view=me" in home
     me = web.render_ai(cfg, "t", view="me")
-    assert ">보유<" in me and ">AI<" in me and "view=picks" in me and "<h2>보유 0</h2>" in me and "최근 추천" not in me
+    assert ">보유<" in me and ">AI<" in me and "view=picks" in me and "<h2>미국 주식 0" in me and "최근 추천" not in me
     pk = web.render_ai(cfg, "t", view="picks")
     assert "장전 판단" in pk and "<h2>보유" not in pk
     src = open(web.__file__, encoding="utf-8").read()

@@ -703,7 +703,13 @@ border:3px solid var(--card);box-shadow:0 0 0 1.5px color-mix(in srgb,currentCol
 .bar2 .nowt{position:absolute;bottom:16px;transform:translateX(-50%);padding:2px 8px;border-radius:10px;font-size:12px;font-weight:750;line-height:1.35;
 white-space:nowrap;font-variant-numeric:tabular-nums;background:color-mix(in srgb,currentColor 13%,var(--card));
 border:1px solid color-mix(in srgb,currentColor 28%,transparent);box-shadow:0 1px 4px color-mix(in srgb,currentColor 14%,transparent);z-index:3}
-.tl .lbl{display:flex;justify-content:space-between;gap:8px;margin-top:6px;font-size:12px;color:var(--mut);font-variant-numeric:tabular-nums;white-space:nowrap}
+.tl .lbl{display:flex;justify-content:space-between;flex-wrap:wrap;gap:2px 8px;margin-top:6px;font-size:12px;color:var(--mut);font-variant-numeric:tabular-nums}
+.tl .lbl>span{white-space:nowrap}.tl .lbl>span:last-child{margin-left:auto}
+h2 .h2r{margin-left:auto;font-weight:600;color:var(--fg);font-variant-numeric:tabular-nums;letter-spacing:0;white-space:nowrap}
+.acct2 .brk{margin-top:12px;border-top:1px solid var(--line)}
+.acct2 .br{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:10px;align-items:baseline;padding:9px 0;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
+.acct2 .br .k{font-size:14px;font-weight:600;white-space:nowrap}.acct2 .br .m{font-size:12.5px;color:var(--mut);text-align:right;overflow-wrap:anywhere}
+.acct2 .br b{font-size:15px;white-space:nowrap}
 .tl .lbl .up{color:var(--up)}.tl .lbl .dn{color:var(--dn)}.tl .lbl .bd{padding:1px 6px;font-size:10.5px;margin-right:4px;color:var(--up)}
 .tl .legend{font-size:12px;color:var(--mut);line-height:1.5;padding:10px 0 12px;border-top:1px solid var(--line)}
 """
@@ -765,22 +771,35 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "home", 
     val = sum(hv(h) for h in holds) * fx2
     pnl = sum(h.get("pnl") or 0 for h in holds) * fx2
     base = val - pnl
-    extra = []
-    if acct.get("total_krw"):
-        extra.append(f"<span>총자산 <b>{acct['total_krw'] / 1e4:,.0f}만</b></span>")
-    if acct.get("cash_krw") is not None:
-        extra.append(f"<span>원화 <b>{acct['cash_krw'] / 1e4:,.0f}만</b></span>")
-    if acct.get("usd_cash") is not None:
-        extra.append(f"<span>달러 <b>${acct['usd_cash']:,.0f}</b></span>")
-    if sells:
-        extra.append(f"<span>AI 실현 <b class={cls(real_pl)}>{won(real_pl * fx)}</b></span>")
+    # 국내 쪽 (보유·주문·판 것)을 먼저 만들어 두고 미국 다음 자리에 끼움 (12/17 사용자: 체계적으로 — 계좌 → 미국 → 국내 → 주문 → 매매)
+    kr = {}
+    if view == "me":
+        try:
+            kr = render_kr(cfg, lc, "me", parts=True, cache=cache) or {}
+        except Exception as ex:                       # 국내 쪽 오류가 있어도 화면 전체는 보이게
+            log.warning("국내 화면 오류: %s", ex)
+    from .home import account_total
+    A = account_total(cache, fx)
     at = cache.get("at")
-    out.append("<section class='card acct2'><div class=cap>내 주식"
-               + (f"<span class=at>{datetime.fromtimestamp(at, KST):%H:%M:%S} 잔고</span>" if at and cache.get("holdings") is not None and not cache.get("error") else "")
-               + "</div>"
-               + (f"<div class=tot>{val:,.0f}원</div>" if holds else "<div class=tot>0원</div>")
-               + (f"<div class='chg {cls(pnl)}'>{won(pnl)} ({pnl / base * 100:+.1f}%)</div>" if base > 0 else "")
-               + (f"<div class=row2>{''.join(extra)}</div>" if extra else "") + "</section>")
+    usd_stock = sum(hv(h) for h in holds)
+    if A["total"]:
+        cash_note = " · ".join(x for x in (f"${acct['usd_cash']:,.0f}" if acct.get("usd_cash") is not None else "",
+                                           f"{acct['cash_krw'] / 1e4:,.0f}만원" if acct.get("cash_krw") is not None else "") if x)
+        brk = [("미국 주식", f"${usd_stock:,.2f}", A["us"]), ("국내 주식", "", A["kr"]), ("현금", cash_note, A["cash"])]
+        rows_ = "".join(f"<div class=br><span class=k>{k}</span><span class=m>{m}</span><b>{v:,.0f}원</b></div>" for k, m, v in brk)
+        rl = real_pl * fx2 + (kr.get("realized") or 0)
+        pbase = A["us"] + A["kr"] - A["pnl"]
+        out.append("<section class='card acct2'><div class=cap>내 계좌 · 총자산"
+                   + (f"<span class=at>{datetime.fromtimestamp(at, KST):%H:%M:%S} 잔고</span>" if at and not cache.get("error") else "")
+                   + "</div>"
+                   + f"<div class=tot>{A['total']:,.0f}원</div>"
+                   + (f"<div class='chg {cls(A['pnl'])}'>보유 주식 평가손익 {won(A['pnl'])} ({A['pnl'] / pbase * 100:+.1f}%)</div>" if pbase > 0 else "")
+                   + f"<div class=brk>{rows_}</div>"
+                   + f"<div class=row2><span>환율 <b>{fx2:,.0f}원</b></span>"
+                   + (f"<span>AI 실현 손익 <b class={cls(rl)}>{won(rl)}</b></span>" if sells or kr.get("realized") else "")
+                   + "</div></section>")
+    else:
+        out.append("<section class='card acct2'><div class=cap>내 계좌</div><div class=note>증권사 잔고를 불러오는 중… (30초마다 갱신)</div></section>")
 
     # 보유: 종목마다 (왼쪽 이름·수량, 오른쪽 평가금액·손익) + 산 값 → 지금. AI 가 관리하는 종목은 손절(익절)선·목표를 막대와 함께
     usd = lambda v: f"${v:,.2f}"                      # noqa: E731
@@ -803,8 +822,9 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "home", 
                 plan += (f"<div class=s style='margin-top:4px'>{datetime.fromisoformat(rv[0]['ts']).astimezone(KST):%m-%d %H:%M} "
                          f"목표 도달 → AI: <b>{e(act)}</b> · {e(rv[0]['reason'][:120])}</div>")
         return (f"<div class=hr><div class=it>{_logo(s_)}<div class=nm><div class=n>{e(h.get('name') or s_)}</div>"
-                f"<div class=s>{h['qty']:,}주 · {e(s_)}</div></div>"
-                f"<div class=r><div class=v>{v:,.0f}원</div><div class='s {cls(pl)}'>{won(pl)} ({r:+.1f}%)</div></div></div>"
+                f"<div class=s>{h['qty']:,}주 · {e(s_)}{'' if p else ' · 직접'}</div></div>"
+                f"<div class=r><div class=v>{usd(hv(h))}</div><div class='s {cls(pl)}'>{'+' if pl >= 0 else '-'}${abs(h.get('pnl') or 0):,.2f} ({r:+.1f}%)</div>"
+                f"<div class=s>{v:,.0f}원</div></div></div>"
                 f"{px}{plan}</div>")
     for h in sorted(holds, key=lambda h: -hv(h)):
         try:
@@ -813,12 +833,15 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "home", 
             log.warning("보유 줄 오류 %s: %s", h.get("symbol"), ex)
             rows.append(f"<div class=hr><div class=it>{_logo(str(h.get('symbol', '?')))}<div class=nm><div class=n>{e(str(h.get('symbol', '?')))}</div>"
                         f"<div class=s>{e(str(h.get('qty', '')))}주</div></div></div></div>")
-    note = ("<div class=legend>AI 종목은 손절선 아래로 내려가면 팔아요. 값이 오르면 손절선도 따라 올라가고, 산 값 위로 올라오면 "
+    note = ("<div class=legend style='border:0;padding-bottom:0'>AI 종목은 손절선 아래로 내려가면 팔아요. 값이 오르면 손절선도 따라 올라가고, 산 값 위로 올라오면 "
             "익절선이 돼요 (닿으면 이익 확정). 목표에 닿으면 AI 가 그때 뉴스·흐름을 보고 계속 보유 · 절반 매도 · 전부 매도를 정하고, "
             "들고 가면 다음 목표를 다시 정해요 (손절선은 최소 본전으로 올림).</div>"
             if any(h["symbol"] in st["positions"] for h in holds) else "")
-    out.append(f"<h2>보유 {len(rows)}</h2><section class='card tl'>"
-               + ("".join(rows) or "<div class=it><span class=s>없음</span></div>") + note + "</section>")
+    out.append(f"<h2>미국 주식 {len(rows)}<span class=h2r>${usd_stock:,.2f} · {usd_stock * fx2:,.0f}원</span></h2><section class='card tl'>"
+               + ("".join(rows) or "<div class=it><span class=s>없음</span></div>") + "</section>")
+    if kr.get("hold"):
+        out.append(kr["hold"])
+    legend = note
 
     # 주문 중 (+ 증권사에 들어갔는데 체결 확인이 안 된 주문)
     unsure = [x for x in st.get("sent", []) if x.get("res") == "uncertain"]
@@ -838,7 +861,9 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "home", 
         items += "".join(f"<div class=it>{_logo(h['symbol'])}<div class=nm><div class=n>{e(h['symbol'])}</div>"
                          f"<div class=s>{h['qty']:,}주 전부 · 정규장 23:35(한국)부터</div></div>"
                          f"<div class=r><span class='bd loss'>정리 매도</span></div></div>" for h in liq)
-        out.append(f"<h2>주문 중</h2><section class='card tl'>{items}</section>")
+        out.append(f"<h2>주문 중 · 미국</h2><section class='card tl'>{items}</section>")
+    if kr.get("orders"):
+        out.append(kr["orders"])
 
     # 판 것
     if sells:
@@ -849,9 +874,13 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "home", 
                         f"<div class='s {cls(t['pnl_pct'])}'>{t['pnl_pct']:+.1f}%</div></div></div>"
                         for t in sells[::-1])
         n, w = len(sells), sum(t["pnl_pct"] > 0 for t in sells)
-        out.append(f"<h2>지난 매매 · {n}번 중 {w}번 이익</h2><section class='card tl'>{items}</section>")
+        out.append(f"<h2>지난 매매 · 미국 · {n}번 중 {w}번 이익</h2><section class='card tl'>{items}</section>")
     elif lb:
-        out.append("<h2>지난 매매</h2><section class='card tl'><div class=it><span class=s>아직 없음</span></div></section>")
+        out.append("<h2>지난 매매 · 미국</h2><section class='card tl'><div class=it><span class=s>아직 없음</span></div></section>")
+    if kr.get("sells"):
+        out.append(kr["sells"])
+    if view == "me" and legend:
+        out.append(f"<details class=card style='margin-top:14px;padding:12px 16px'><summary class=s>손절선·목표 막대 보는 법</summary>{legend}</details>")
 
     # AI 추천 탭 (12/9 사용자: 의미 없는 건 빼고, 판단·근거·% 를 맥락 있게) — 추천 성적·장기 후보는 뺌
     if view == "picks":
@@ -885,13 +914,6 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "home", 
         except Exception as ex:
             log.warning("기록 화면 오류: %s", ex)
             pk = [f"<p>기록을 읽지 못했어요: {e(str(ex))}</p>"]
-    try:
-        krh = render_kr(cfg, lc, view) if view == "me" else ""
-    except Exception as ex:                           # 국내 쪽 오류가 있어도 화면 전체는 보이게
-        log.warning("국내 화면 오류: %s", ex)
-        krh = ""
-    if view == "me":
-        out.insert(1, krh)
     from .home import HOME_CSS
     nav = "".join(f"<a{' class=on' if v == view else ''} href='/?k={e(token)}&view={v}'>{t}</a>"
                   for v, t in (("home", "홈"), ("me", "보유"), ("picks", "AI"), ("log", "기록")))
@@ -1068,68 +1090,78 @@ def render_log(cfg, token: str) -> str:
             + ("".join(items) or "<div class=it><span class=s>아직 기록 없음</span></div>") + "</section>")
 
 
-def render_kr(cfg, lc, view: str) -> str:
-    """국내 주식 (AI 실매매·추천). view=me: 보유·주문·판 것, picks: 최근 국내 추천."""
+def _logo_kr(code: str, name: str) -> str:
+    """국내 종목: 같은 색 동그라미에 회사 이름 앞 두 글자 (코드 숫자보다 알아보기 쉬움)."""
+    h = sum(ord(c) * (i + 7) for i, c in enumerate(code)) % 360
+    return f"<span class=lg style='--h:{h}'>{html.escape((name or code)[:2])}</span>"
+
+
+def render_kr(cfg, lc, view: str, parts: bool = False, cache: dict | None = None):
+    """국내 주식 (AI 실매매). view=me: 보유·주문·판 것. parts=True 면 {hold, orders, sells, realized} 로 나눠 돌려줌
+    (보유 탭이 미국 다음 자리에 하나씩 끼움). 잔고는 30초마다 받는 계좌 잔고(cache['kr_holdings'])가 있으면 그것, 없으면 장부의 마지막 잔고."""
     from . import discover_kr
     e = html.escape
     on = discover_kr.enabled(lc)
     w = lambda v: f"{v:,.0f}원"                       # noqa: E731
     sg = lambda v: f"{v:+,.0f}원"                     # noqa: E731
     cls = lambda v: "up" if (v or 0) > 0 else "dn" if (v or 0) < 0 else "mut"   # noqa: E731
-    out = []
-    if view == "me":
-        if not on:
-            return ""
-        lb = discover_kr.live_book(lambda: lc)
-        st = lb.s if lb else {"positions": {}, "orders": [], "prices": {}}
-        prices = st.get("prices", {})
-        snap = st.get("acct_snap") or {}
-        holds = {h["symbol"]: h for h in snap.get("holdings") or []}
-        for s_, p in st["positions"].items():
-            holds.setdefault(s_, {"symbol": s_, "name": "", "qty": p["qty"], "avg": p["entry"], "last": prices.get(s_, p["entry"])})
-        rows = []
-        for h in sorted(holds.values(), key=lambda h: -(h.get("last") or h.get("avg") or 0) * h["qty"]):
-            s_, p = h["symbol"], st["positions"].get(h["symbol"])
-            avg, cur = h.get("avg") or (p or {}).get("entry"), h.get("last") or prices.get(s_)
+    res = {"hold": "", "orders": "", "sells": "", "realized": 0.0}
+    if view != "me" or not on:
+        return res if parts else ""
+    lb = discover_kr.live_book(lambda: lc)
+    st = lb.s if lb else {"positions": {}, "orders": [], "prices": {}}
+    prices = st.get("prices", {})
+    snap = st.get("acct_snap") or {}
+    fresh = (cache or {}).get("kr_holdings")
+    src = fresh if fresh is not None else snap.get("holdings") or []
+    holds = {h["symbol"]: h for h in src if h.get("qty", 0) > 0}
+    for s_, p in st["positions"].items():
+        holds.setdefault(s_, {"symbol": s_, "name": "", "qty": p["qty"], "avg": p["entry"], "last": prices.get(s_, p["entry"])})
+    val = lambda h: h.get("value") or (h.get("last") or h.get("avg") or 0) * h["qty"]   # noqa: E731
+    rows = []
+    for h in sorted(holds.values(), key=lambda h: -val(h)):
+        s_, p = h["symbol"], st["positions"].get(h["symbol"])
+        avg, cur = h.get("avg") or (p or {}).get("entry"), h.get("last") or prices.get(s_)
+        r = h.get("pnl_pct")
+        if r is None:
             r = (cur / avg - 1) * 100 if avg and cur else 0.0
-            pl = (cur - avg) * h["qty"] if avg and cur else 0.0
-            plan = ""
-            if p:
-                plan = plan_bar(p["stop"], p["target"], avg or p["entry"], cur or p["entry"], w).replace(
-                    "class=plan2", "class=plan2 style='margin-left:0'", 1)    # 국내 줄엔 로고가 없어서 들여쓰기 없음
-                rv = (p.get("reviews") or [])[-1:]
-                if rv:
-                    act = {"hold": "계속 보유", "sell_half": "절반 매도", "sell_all": "전부 매도"}.get(rv[0]["action"], rv[0]["action"])
-                    plan += f"<div class=s>목표 도달 → AI: <b>{e(act)}</b> · {e(rv[0]['reason'][:120])}</div>"
-            rows.append(f"<div class=hr><div class=it><div class=nm><div class=n>{e(h.get('name') or s_)}</div>"
-                        f"<div class=s>{h['qty']:,}주 · {e(s_)}</div></div>"
-                        f"<div class=r><div class=v>{w((cur or 0) * h['qty'])}</div><div class='s {cls(pl)}'>{sg(pl)} ({r:+.1f}%)</div></div></div>"
-                        + (f"<div class=px2>산 값 <b>{w(avg)}</b> → 지금 <b class={cls(r)}>{w(cur)}</b></div>" if avg and cur else "")
-                        + f"<div class=plan2>{plan}</div></div>")
-        when = f" · {datetime.fromtimestamp(snap['ts'], KST):%m/%d %H:%M} 잔고" if snap.get("ts") else ""
-        out.append(f"<h2>국내 주식 {len(rows)}{when}</h2><section class='card tl'>"
+        pl = h.get("pnl") if h.get("pnl") is not None else ((cur - avg) * h["qty"] if avg and cur else 0.0)
+        plan = ""
+        if p:
+            plan = plan_bar(p["stop"], p["target"], avg or p["entry"], cur or p["entry"], w)
+            rv = (p.get("reviews") or [])[-1:]
+            if rv:
+                act = {"hold": "계속 보유", "sell_half": "절반 매도", "sell_all": "전부 매도"}.get(rv[0]["action"], rv[0]["action"])
+                plan += f"<div class=s>목표 도달 → AI: <b>{e(act)}</b> · {e(rv[0]['reason'][:120])}</div>"
+        rows.append(f"<div class=hr><div class=it>{_logo_kr(s_, h.get('name') or '')}<div class=nm><div class=n>{e(h.get('name') or s_)}</div>"
+                    f"<div class=s>{h['qty']:,}주 · {e(s_)}{'' if p else ' · 직접'}</div></div>"
+                    f"<div class=r><div class=v>{w(val(h))}</div><div class='s {cls(pl)}'>{sg(pl)} ({r:+.1f}%)</div></div></div>"
+                    + (f"<div class=px2>산 값 <b>{w(avg)}</b> → 지금 <b class={cls(r)}>{w(cur)}</b></div>" if avg and cur else "")
+                    + plan + "</div>")
+    tot = sum(val(h) for h in holds.values())
+    res["hold"] = (f"<h2>국내 주식 {len(rows)}<span class=h2r>{tot:,.0f}원</span></h2><section class='card tl'>"
                    + ("".join(rows) or "<div class=it><span class=s>없음 · 장중(09:00~15:20)에 AI가 사고팔아요</span></div>") + "</section>")
-        if st["orders"]:
-            items = "".join(f"<div class=hr><div class=it><div class=nm><div class=n>{e(o['symbol'])}</div>"
-                            + (f"<div class=s style='color:var(--warn)'>{e(o['err'])}</div>" if o.get("err") else f"<div class=s>{e(o.get('theme', ''))}</div>")
-                            + f"</div><div class=r><span class='bd wait'>{w(o['buy_below'])} 이하</span></div></div>"
-                            + order_bar(o["buy_below"], prices.get(o["symbol"]), o.get("stop"), o.get("target"), w, o.get("err", "")).replace(
-                                "class=plan2", "class=plan2 style='margin-left:0'", 1) + "</div>"
-                            for o in st["orders"])
-            out.append(f"<h2>국내 주문 중</h2><section class='card tl'>{items}</section>")
-        try:
-            with open(lb.p("trades.jsonl"), encoding="utf-8") as f:
-                sells = [t for t in (json.loads(x) for x in f if x.strip()) if t.get("kind") == "sell"]
-        except (FileNotFoundError, AttributeError):
-            sells = []
-        if sells:
-            items = "".join(f"<div class=it><div class=nm><div class=n>{e(t['symbol'])} <span class=bd>{e(t.get('why', ''))}</span></div>"
-                            f"<div class=s>{sold_when(t)} · {w(t['entry'])} → {w(t['price'])}</div></div>"
-                            f"<div class=r><div class='v {cls(t['pnl_pct'])}'>{sg((t['price'] - t['entry']) * t['qty'])}</div>"
-                            f"<div class='s {cls(t['pnl_pct'])}'>{t['pnl_pct']:+.1f}%</div></div></div>" for t in sells[::-1][:10])
-            out.append(f"<h2>국내 지난 매매</h2><section class='card tl'>{items}</section>")
-        return "".join(out)
-    return ""                                         # 국내 추천은 AI 추천 탭(decision_section)에서 보여줌
+    if st["orders"]:
+        items = "".join(f"<div class=hr><div class=it>{_logo_kr(o['symbol'], o.get('name') or '')}<div class=nm><div class=n>{e(o.get('name') or o['symbol'])}</div>"
+                        + (f"<div class=s style='color:var(--warn)'>{e(o['err'])}</div>" if o.get("err") else f"<div class=s>{e(o.get('theme', ''))}</div>")
+                        + f"</div><div class=r><span class='bd wait'>{w(o['buy_below'])} 이하</span></div></div>"
+                        + order_bar(o["buy_below"], prices.get(o["symbol"]), o.get("stop"), o.get("target"), w, o.get("err", "")) + "</div>"
+                        for o in st["orders"])
+        res["orders"] = f"<h2>주문 중 · 국내</h2><section class='card tl'>{items}</section>"
+    try:
+        with open(lb.p("trades.jsonl"), encoding="utf-8") as f:
+            sells = [t for t in (json.loads(x) for x in f if x.strip()) if t.get("kind") == "sell"]
+    except (FileNotFoundError, AttributeError):
+        sells = []
+    if sells:
+        res["realized"] = sum((t["price"] - t["entry"]) * t["qty"] for t in sells)
+        n, wn = len(sells), sum(t["pnl_pct"] > 0 for t in sells)
+        items = "".join(f"<div class=it>{_logo_kr(t['symbol'], t.get('name') or '')}<div class=nm><div class=n>{e(t.get('name') or t['symbol'])} <span class=bd>{e(t.get('why', ''))}</span></div>"
+                        f"<div class=s>{sold_when(t)} · {w(t['entry'])} → {w(t['price'])}</div></div>"
+                        f"<div class=r><div class='v {cls(t['pnl_pct'])}'>{sg((t['price'] - t['entry']) * t['qty'])}</div>"
+                        f"<div class='s {cls(t['pnl_pct'])}'>{t['pnl_pct']:+.1f}%</div></div></div>" for t in sells[::-1][:10])
+        res["sells"] = f"<h2>지난 매매 · 국내 · {n}번 중 {wn}번 이익</h2><section class='card tl'>{items}</section>"
+    return res if parts else res["hold"] + res["orders"] + res["sells"]
 
 
 def live_skip(p: dict, min_conf: float) -> str:
