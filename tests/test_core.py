@@ -3123,8 +3123,8 @@ def test_core_signal_and_weights():
     s = core.signal(up)
     assert s["above"] and s["e"] == 3.0 and core.weights(3.0) == {"TQQQ": 1.0, "QQQ": 0.0}
     down = [100 * 0.999 ** i for i in range(260)]
-    assert core.signal(down)["e"] == 0 and core.weights(0) == {"SGOV": 1.0}
-    assert core.weights(0.5) == {"QQQ": 0.5, "SGOV": 0.5} and core.weights(2.0) == {"TQQQ": 0.5, "QQQ": 0.5}
+    assert core.signal(down)["e"] == 0 and core.weights(0) == {}            # 12/22: SGOV 안 삼 → 남는 몫은 AI
+    assert core.weights(0.5) == {"QQQ": 0.5} and core.weights(2.0) == {"TQQQ": 0.5, "QQQ": 0.5}
     import random
     random.seed(3)
     wig = [100.0]
@@ -3174,6 +3174,34 @@ def test_core_step_once_a_day_and_ai_room(tmp_path):
     tot = st["own"]["TQQQ"] * 50 + 1000 + 500
     assert abs(room - max(0, min(500, tot * 0.2 - 1000))) < 1e-6
     assert core.ai_room(d, 0.0, 1000.0, 500.0) == 500.0                     # 꺼져 있으면 그대로
+
+
+def test_core_downtrend_gives_its_share_to_ai(tmp_path):
+    """12/22: 하락 추세면 핵심은 ETF 를 안 사고(예전 SGOV 는 팖) 그 몫을 AI 가 다 씀. e<1 이면 남는 몫만 AI 에."""
+    from autostock import core
+    d = str(tmp_path)
+    now = datetime(2026, 12, 21, 15, 52, tzinfo=ET)
+    t = int(now.timestamp())
+    down = [(t - (300 - i) * 86400, 0, 0, 0, 100 * 0.999 ** i, 1) for i in range(300)]
+    def q(sym, rng="5d", interval="5m", prepost=False):
+        if sym == "QQQ" and interval == "1d":
+            return {"meta": {}, "bars": down}
+        p = {"QQQ": down[-1][4], "TQQQ": 50.0, "SGOV": 100.0}[sym]
+        return {"meta": {}, "bars": [(t, p, p, p, p, 1)]}
+    class B:
+        def buying_power(self, sym, px): return 10_000.0
+    sent = []
+    def trader(side, sym, qty, ref):
+        sent.append((side, sym, qty)); return qty, ref
+    core.save_state(d, {"own": {"SGOV": 3}, "e": 0.0})
+    r = core.core_step(d, 0.5, now, B(), trader, 5000.0, q)
+    assert r["sig"]["e"] == 0 and sent == [("sell", "SGOV", 3)]            # 사는 건 없음
+    assert core.load_state(d)["own"] == {} and core.load_state(d)["w"] == {}
+    assert core.ai_room(d, 0.5, ai_value=5000.0, power=10_000.0) == 10_000.0   # AI 가 주문 가능한 돈 전부
+    core.save_state(d, {"own": {"QQQ": 10}, "px": {"QQQ": 500.0}, "w": {"QQQ": 0.6}, "e": 0.6})
+    room = core.ai_room(d, 0.5, ai_value=1000.0, power=4000.0)            # 핵심이 주식에 쓰는 몫 = 0.5 × 0.6 = 30%
+    assert abs(room - min(4000.0, (5000 + 1000 + 4000) * 0.7 - 1000)) < 1e-6
+    assert core.ai_room(str(tmp_path / "new"), 0.5, 1000.0, 700.0) == 700.0   # 아직 판단 전이면 AI 가 다 씀
 
 
 def test_ai_buys_half_in_downtrend(tmp_path):

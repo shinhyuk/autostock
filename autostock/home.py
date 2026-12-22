@@ -199,7 +199,7 @@ def render_home(lc, cache: dict, ai_state: dict, quote_fn, activity: list[dict],
     elif sig.get("above"):
         head = f"나스닥 {ex:.1f}배로 투자"
     else:
-        head = "주식 0% · 현금으로 대기"
+        head = "하락 추세 · 이 몫도 지금은 AI 종목 매매가 씀"
     ser = core.series(quote_fn)
     last = ser["c"][-1] if ser and ser.get("c") else None
     sma = sig.get("sma")
@@ -221,7 +221,7 @@ def render_home(lc, cache: dict, ai_state: dict, quote_fn, activity: list[dict],
     wd = "월화수목금토일"
     when = (f"다음 판단 {nxt:%m/%d}({wd[nxt.weekday()]}) {nxt:%H:%M} · 미국 장 마감 10분 전에 하루 한 번만 사고팖" if nxt else "")
     why = ("나스닥이 200일 평균선 위 = 상승 추세. 시장이 조용할수록 비중을 키움 (최대 3배)" if sig.get("above") else
-           "나스닥이 200일 평균선 아래 = 하락 추세. 다시 올라설 때까지 주식을 들지 않음")
+           "나스닥이 200일 평균선 아래 = 하락 추세. 다시 올라설 때까지 이 전략은 ETF 를 안 사고, 그 돈을 AI 종목 매매가 씀 (SGOV 안 삼)")
     out.append("<h2 class=sec>지금 전략</h2><section class='card strat'>"
                f"<div class=lab><span>핵심 ETF 전략 · 봇 돈의 {frac * 100:.0f}%</span><span class='mode {mode}'>{label}</span></div>"
                f"<div class=head>{e(head)}</div><div class=why>{why}</div>"
@@ -246,15 +246,17 @@ def render_home(lc, cache: dict, ai_state: dict, quote_fn, activity: list[dict],
     parts = [("핵심 ETF", core_krw, "var(--core)"), ("AI 종목 (미국)", ai_krw, "var(--ai)"),
              ("AI 종목 (국내)", kr_ai, "var(--ai)"), ("직접 산 종목", other, "var(--kr)"), ("현금", A["cash"], "var(--cash)")]
     tot = total or sum(v for _, v, _ in parts) or 1
+    use = frac * sum(v for k, v in w.items() if k in (core.BASE, core.LEV)) if sig else frac   # 지금 신호로 핵심이 주식에 쓸 몫
     out.append("<h2 class=sec>돈 배분</h2><section class=card>"
-               f"<div class=lab><span>목표: 핵심 {frac * 100:.0f}% · AI {100 - frac * 100:.0f}%</span>"
+               f"<div class=lab><span>목표: 핵심 {use * 100:.0f}% · AI {100 - use * 100:.0f}%"
+               + (" (하락 추세라 핵심 몫도 AI)" if frac > 0 and sig and use <= 0 else "") + "</span>"
                f"<span class=num>합계 {tot / 1e4:,.0f}만</span></div>"
                "<div class=stack>" + "".join(f"<i style='width:{v / tot * 100:.1f}%;background:{c}'></i>" for _, v, c in parts if v > 0) + "</div>"
                "<div class=rows>" + "".join(f"<div class=r><span class=k><i style='background:{c}'></i>{n}</span>"
                                             f"<span class='v num'>{v:,.0f}원<small>{v / tot * 100:.0f}%</small></span></div>"
                                             for n, v, c in parts if v >= 1 or n in ("핵심 ETF", "AI 종목 (미국)"))
                + "</div>" + ("<div class=why style='margin-top:8px'>AI 종목이 팔리면 그 돈이 목표 비율에 맞게 핵심 ETF 로 옮겨갑니다.</div>"
-                            if frac > 0 and core_krw < tot * frac * 0.9 else "") + "</section>")
+                            if use > 0 and core_krw < tot * use * 0.9 else "") + "</section>")
 
     # ── 보유 종목 (미국 달러 → 원화 환산, 국내는 원화 그대로)
     if holds or krh:

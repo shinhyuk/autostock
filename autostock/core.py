@@ -7,6 +7,10 @@
   - 매매 횟수를 줄이려고 e 가 지금보다 0.3 넘게 바뀌거나 200일선 위아래가 바뀔 때만 다시 맞춘다.
   결과: 연 +14.9%, 최대 낙폭 -45% (같은 기간 QQQ 보유 연 +10.4%, 낙폭 -70%). 하루 늦게 매매해도 +15.3%.
   변동성이 낮은 상승장에서 비중을 키우고, 출렁이거나 하락 추세면 줄이는 규칙 (변동성 관리: Moreira & Muir 2017).
+  12/22 GitHub 인기 AI 트레이딩 방식으로 만든 에이전트 12개 비교(research/agents_bt.py, 2011~2026)에서도 1등 (연 +20.9%, QQQ 보유 +18.0%).
+
+12/22 바꿈 (12/17 사용자 '안전금액 하지 마라, 다 AI 가 써'): SGOV 는 안 산다. 하락 추세(e=0)면 이 전략 몫 전부,
+  e<1 이면 남는 몫을 AI 종목 매매가 쓴다 (ai_room). 상승 추세로 돌아서면 AI 종목이 팔리는 대로 돈이 이쪽으로 옮겨 온다.
 
 실계좌: 정규장 마감 10분 전(15:50 ET)에 하루 한 번 판단하고 그때 가격으로 주문한다.
 이 전략이 산 수량만 기록해 그만큼만 판다 (사용자가 직접 산 QQQ 등은 건드리지 않음).
@@ -29,6 +33,7 @@ TARGET_VOL, VOL_WIN, SMA_N, CAP, STEP = 0.35, 20, 200, 3.0, 0.3
 BASE, LEV, SAFE = "QQQ", "TQQQ", "SGOV"
 RUN_FROM, RUN_TO = (15, 50), (15, 58)          # ET, 정규장 마감 직전
 CASH_USE = 0.98
+IDLE_TO_AI = True                              # 12/22: SGOV 대신 남는 몫은 AI 가 씀 (False 면 예전처럼 SGOV)
 MIN_TRADE_USD = 50                             # 이보다 작은 차이는 안 맞춤
 
 
@@ -77,10 +82,11 @@ def signal(closes: list[float], prev_e: float = 0.0) -> dict:
 
 
 def weights(e: float) -> dict:
+    """노출 배수 → 이 전략 몫 안에서 종목별 비중. 합이 1 보다 작으면 나머지는 AI 몫 (IDLE_TO_AI)."""
     if e <= 0:
-        return {SAFE: 1.0}
+        return {} if IDLE_TO_AI else {SAFE: 1.0}
     if e <= 1:
-        return {BASE: round(e, 4), SAFE: round(1 - e, 4)}
+        return {BASE: round(e, 4)} if IDLE_TO_AI else {BASE: round(e, 4), SAFE: round(1 - e, 4)}
     t = (e - 1) / 2
     return {LEV: round(t, 4), BASE: round(1 - t, 4)}
 
@@ -131,13 +137,25 @@ def core_value(st: dict, px: dict) -> float:
     return sum(q * px.get(s, (st.get("px") or {}).get(s, 0)) for s, q in (st.get("own") or {}).items())
 
 
+def stock_share(st: dict, frac: float) -> float:
+    """봇 돈 중 이 전략이 지금 주식(QQQ·TQQQ)에 쓰는 비율 = frac × 마지막 판단의 비중 합. 하락 추세면 0."""
+    w = st.get("w") or {}
+    if not IDLE_TO_AI:
+        return frac if w else 0.0
+    return frac * sum(v for k, v in w.items() if k in (BASE, LEV))
+
+
 def ai_room(data_dir: str, frac: float, ai_value: float, power: float) -> float:
-    """AI 매매가 지금 쓸 수 있는 돈: (봇 전체 돈 × (1 − frac)) − AI 보유. 이 전략 몫의 현금은 남겨 둔다."""
+    """AI 매매가 지금 쓸 수 있는 돈: (봇 전체 돈 × (1 − 이 전략이 주식에 쓰는 비율)) − AI 보유.
+    하락 추세(마지막 판단 e=0)거나 아직 한 번도 판단 안 했으면 주문 가능한 돈 전부."""
     if frac <= 0:
         return power
     st = load_state(data_dir)
+    use = stock_share(st, frac)
+    if use <= 0:
+        return power
     total = core_value(st, st.get("px") or {}) + ai_value + power
-    return max(0.0, min(power, total * (1 - frac) - ai_value))
+    return max(0.0, min(power, total * (1 - use) - ai_value))
 
 
 def due(now_et: datetime, st: dict) -> bool:
@@ -167,7 +185,7 @@ def core_step(data_dir: str, frac: float, now_et: datetime, broker, trader, ai_v
     own = {k: v for k, v in (st.get("own") or {}).items() if v > 0}
     total = core_value(st, px) + ai_value + power
     core_usd = total * frac
-    changed = abs(sig["e"] - st.get("e", -1)) > 1e-9 or not own
+    changed = abs(sig["e"] - st.get("e", -1)) > 1e-9 or not own or bool(IDLE_TO_AI and own.get(SAFE))   # 예전에 산 SGOV 는 정리
     orders = plan(core_usd, w, own, px, power) if changed or _drift(own, px, w, core_usd) else []
     done, err = [], ""
     for side, sym, q in orders:
@@ -252,14 +270,17 @@ def card_html(data_dir: str, frac: float, quote_fn, e=None) -> str:
     own = st.get("own") or {}
     held = " · ".join(f"{k} {q}주" for k, q in own.items()) or "아직 없음"
     status = (f"<span class='bd win'>켜짐 · 봇 돈의 {frac * 100:.0f}%</span>" if frac > 0 else "<span class=bd>꺼짐</span>")
+    if sig and not w and IDLE_TO_AI:
+        rows = "<div class=s>하락 추세 → 이 전략 몫도 지금은 AI 종목 매매가 씀 (SGOV 안 삼)</div>"
     last = (f"<div class=s>마지막 판단 {st['day']} · 전략 몫 ${st.get('core_usd', 0):,.0f}"
             + (f" · <span class=dn>{e(st['err'])}</span>" if st.get("err") else "") + "</div>") if st.get("day") else ""
     return ("<section class=card><div class=cap>핵심 ETF 전략 " + status + "</div>"
             f"<div class=s style='margin:6px 0'>{e((sig or {}).get('why', '시세 확인 중'))}</div>"
             + (f"<div class=s>지금 신호라면 이렇게 나눔 (매일 한국 05:50 · 여름 04:50 에 판단해 그때만 주문):</div>{rows}" if rows else "")
             + f"<div class=s>전략이 가진 것: {e(held)}</div>{last}"
-            "<div class=s style='opacity:.75'>규칙: QQQ 200일선 아래면 주식 0%. 위면 목표 변동성 35% ÷ 최근 20일 변동성만큼 QQQ~TQQQ(최대 3배). "
-            "백테스트 2001~2026: 연 +14.9% · 최대 낙폭 -45% (QQQ 보유 +10.4% · -70%)</div></section>")
+            "<div class=s style='opacity:.75'>규칙: QQQ 200일선 아래면 이 몫도 AI 가 씀. 위면 목표 변동성 35% ÷ 최근 20일 변동성만큼 QQQ~TQQQ(최대 3배). "
+            "백테스트 2001~2026: 연 +14.9% · 최대 낙폭 -45% (QQQ 보유 +10.4% · -70%) · "
+            "GitHub AI 트레이딩 방식 에이전트 12개와 비교(2011~2026)해도 1등 연 +20.9%</div></section>")
 
 
 _SERIES: dict = {}
