@@ -1035,13 +1035,14 @@ def render_log(cfg, token: str) -> str:
     except (FileNotFoundError, ValueError):
         hb = {}
     beats = ""
-    for k, name in (("us", "미국 추천·매매"), ("news", "미국 속보 감시"), ("kr", "국내 추천·매매"), ("kr_news", "국내 속보 감시")):
+    for k, name in (("us", "미국 추천·매매"), ("news", "미국 속보 감시"), ("kr", "국내 추천·매매"), ("kr_news", "국내 속보 감시"),
+                    ("filings", "공시 필터 (안 살 종목)")):
         b = hb.get(k)
         if not b:
             beats += f"<div class=it><div class=l><b>{name}</b><div class=s>아직 기록 없음 (서버가 새 버전으로 바뀌는 중일 수 있음)</div></div><div class=r><span class=bd>?</span></div></div>"
             continue
         age = time.time() - b["ts"]
-        ok = age < (120 if "news" in k else 180)
+        ok = age < (120 if "news" in k else 2400 if k == "filings" else 180)      # 공시 필터는 30분마다
         beats += (f"<div class=it><div class=l><b>{name}</b><div class=s>{e(b['msg'])}</div></div><div class=r>"
                   f"<span class='bd {'win' if ok else 'loss'}'>{'동작 중' if ok else '멈춤?'} · {int(age)}초 전</span></div></div>")
     nu, nk = discover.next_run_kst(market_hours.now_et()), discover_kr.next_run(now)
@@ -1847,6 +1848,8 @@ def main() -> int:
                      daemon=True).start()
     threading.Thread(target=discover_kr.news_loop, args=(lambda: config.load("paper"), threading.Event(), lambda: config.load("live")),
                      daemon=True).start()
+    from . import filings          # 12/24: 나쁜 공시 종목 목록 하루 한 번 (국내 유상증자·CB, 미국 실적 쇼크)
+    threading.Thread(target=filings.loop, args=(lambda: config.load("paper"), threading.Event()), daemon=True).start()
     board.REC = board.Recorder(config.load("paper").data_dir)
     if soxl:
         from . import signals as sigbook

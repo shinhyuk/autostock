@@ -25,7 +25,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from . import market_hours
+from . import filings, market_hours
 
 log = logging.getLogger("discover")
 START_KRW = 10_000_000
@@ -102,6 +102,8 @@ SYSTEM = """\
 - 뒤쫓아 사지 말 것: buy_below 는 지금 가격 이하의 '저점' 가격(최근 지지선·눌림 구간)
 - stop 은 buy_below 보다 낮게, target 은 buy_below 보다 높게. 근거 없는 큰 목표 금지
 - 이미 보유·대기 중인 종목은 다시 추천하지 말 것
+- 직전 분기 실적이 크게 나빴던 종목(EPS 가 1년 전보다 평소 변동폭의 2배 넘게 줄어듦)은 고르지 말 것: 서버가 안 삼
+  (12/23 백테스트: 그 뒤 20~60일 동안 지수보다 1~2% 약함)
 - 근거(thesis)는 한국어 두세 문장, 어떤 뉴스에 근거했는지 포함
 - 검색은 뉴스·공시 확인에만 쓰세요. 현재가를 찾으려고 검색하지 마세요: 가격(buy_below·stop·target)은 아는 범위에서 대략 적으면
   되고, 서버가 실제 시세로 다시 맞춥니다. 티커만은 정확해야 합니다.
@@ -789,7 +791,9 @@ def mirror(paper: Book, live: Book, since: int) -> None:
 
 def buy_now(rows: list[dict], live: Book, now: datetime, n: int = BUY_PER_RUN, min_conf: float = MIN_CONF) -> list[str]:
     """이번 회차 추천 중 확신도 높은 순으로 최대 n 개를 '지금 가격 근처'(추천 때 가격 +1% 이하)에 바로 사도록 실계좌 장부에 건다.
-    저점을 기다리지 않는다 (좋은 추천일수록 저점을 안 주고 올라가 실제로는 하나도 못 샀음). 다음 회차까지 안 사지면 취소."""
+    저점을 기다리지 않는다 (좋은 추천일수록 저점을 안 주고 올라가 실제로는 하나도 못 샀음). 다음 회차까지 안 사지면 취소.
+    12/24: 나쁜 공시(국내 유상증자·CB 90일, 미국 직전 실적 SUE ≤ -2) 종목은 빼고 (filings.py)."""
+    rows = filings.guard(rows, now)
     fixed = []
     for r in rows:                                    # AI 가 가격을 잘못 알았으면(손절<지금<목표 아님) 실제 가격 기준 규칙으로 다시 잡음
         if r.get("last") and not r.get("hard") and not (r["stop"] < r["last"] < r["target"]):
@@ -1819,7 +1823,7 @@ def chase_guard(rows: list[dict], quote_fn=chart) -> list[dict]:
             if prev and last / prev - 1 > CHASE_MAX:
                 r = {**r, "hard": "chased", "why": f"전일보다 이미 {(last / prev - 1) * 100:.0f}% 올라 안 삼"}
         out.append(r)
-    return out
+    return filings.guard(out)                         # 12/24: 나쁜 공시 종목도 여기서 표시 (안 산 이유 화면용)
 
 
 def skip_reasons(rows: list[dict], guarded: list[dict], live, bought: list[str], min_conf: float) -> dict:

@@ -2652,9 +2652,9 @@ def test_kr_verify_names_and_news_step(tmp_path):
     live = dc.Book(str(tmp_path / "live"), 1.0, 1e12, dc.ALL_CASH_FRAC, 8, lambda s_, y, q, r: calls.append((s_, y, q)) or (q, r),
                    rules=True, atr_fn=lambda s_: 0.05, market="kr", account_fn=lambda: {"holdings": [], "open": []},
                    cash_fn=lambda s_, p: 5_000_000)
-    heads = [{"ts": now.timestamp(), "publisher": "DART 공시", "title": "[코스닥]가나전자 - 단일판매ㆍ공급계약체결", "tickers": []}]
-    alert = kr.KRAlert(is_event=True, headline=heads[0]["title"], why="매출 50% 규모 수주", confidence=.8,
-                       picks=[kr.KRFastPick(symbol="111111", name="가나전자", reason="대형 수주", confidence=.8),
+    heads = [{"ts": now.timestamp(), "publisher": "DART 공시", "title": "[코스닥]가나전자 - 주요사항보고서(자기주식취득결정)", "tickers": []}]
+    alert = kr.KRAlert(is_event=True, headline=heads[0]["title"], why="시가총액 10% 규모 자사주 취득", confidence=.8,
+                       picks=[kr.KRFastPick(symbol="111111", name="가나전자", reason="대규모 자사주 매입", confidence=.8),
                               kr.KRFastPick(symbol="222222", name="다라중공업", reason="x", confidence=.9)])
     q = lambda sym, rng="5d", interval="5m", prepost=False: {"meta": {"chartPreviousClose": 10000}, "bars": [(now.timestamp(), 10500, 10500, 10500, 10500, 1)]}
     r = kr.news_step(N(model="m"), str(tmp_path / "kr"), lambda: live, now, fetch=lambda: heads, screen=lambda h: (alert, {}),
@@ -3296,3 +3296,118 @@ def test_core_zero_unwinds_own_holdings(tmp_path):
     r = core.core_step(d, 0.0, datetime(2026, 12, 17, 11, 0, tzinfo=market_hours.ET), None, tr, 0, qf)
     assert sold == [("sell", "SGOV", 10)] and r["unwind"] and core.load_state(d)["own"] == {}
     assert core.core_step(d, 0.0, datetime(2026, 12, 17, 11, 10, tzinfo=market_hours.ET), None, tr, 0, qf) is None
+
+
+def _kr_live(tmp_path, calls):
+    from autostock import discover as dc
+    return dc.Book(str(tmp_path / "live"), 1.0, 1e12, dc.ALL_CASH_FRAC, 8, lambda s_, y, q, r: calls.append((s_, y, q)) or (q, r),
+                   rules=True, atr_fn=lambda s_: 0.05, market="kr", account_fn=lambda: {"holdings": [], "open": []},
+                   cash_fn=lambda s_, p: 5_000_000)
+
+
+def test_kr_news_does_not_chase_contract_buyback_cancel_bonus_filings(tmp_path):
+    """12/24 사용자 승인: 공급계약·수주·소각·무상증자 공시를 보고 사는 속보 매수는 막음 (1분 뒤 사도 이미 반영, 그 뒤 평균 하락)."""
+    from types import SimpleNamespace as N
+    from autostock import discover_kr as kr
+    now = datetime(2026, 12, 7, 10, 0, tzinfo=kr.KST)
+    assert "공급계약·수주, 주식 소각, 무상증자" in kr.ALERT_SYSTEM and "is_event=false" in kr.ALERT_SYSTEM
+    q = lambda sym, rng="5d", interval="5m", prepost=False: {"meta": {"chartPreviousClose": 10000}, "bars": [(now.timestamp(), 10500, 10500, 10500, 10500, 1)]}
+    for i, (title, reason) in enumerate((("[코스닥]가나전자 - 단일판매ㆍ공급계약체결", "매출 50% 규모 계약"),
+                                         ("[코스닥]가나전자 - 주식소각결정", "주주환원"),
+                                         ("[코스닥]가나전자 - 주요사항보고서(무상증자결정)", "1주당 1주"),
+                                         ("가나전자, 중동서 대형 플랜트 따내", "5천억 수주"))):     # 제목에 없어도 고른 이유에 있으면 막음
+        calls = []
+        live = _kr_live(tmp_path / str(i), calls)
+        heads = [{"ts": now.timestamp(), "publisher": "DART 공시", "title": title, "tickers": []}]
+        alert = kr.KRAlert(is_event=True, headline=title, why="x", confidence=.9,
+                           picks=[kr.KRFastPick(symbol="111111", name="가나전자", reason=reason, confidence=.9)])
+        r = kr.news_step(N(model="m"), str(tmp_path / f"kr{i}"), lambda: live, now, fetch=lambda: heads, screen=lambda h: (alert, {}),
+                         quote_fn=q, atr_fn=lambda s_: 0.05, name_fn=lambda c: "가나전자")
+        assert r["bought"] == [] and not calls and not live.s["orders"], title
+        ev = [json.loads(l) for l in open(tmp_path / f"kr{i}" / "news.jsonl", encoding="utf-8") if '"event"' in l][-1]
+        assert "공급계약" in ev["skip"]["111111"]                     # 화면의 '안 산 이유'
+
+
+def test_filings_guard_blocks_recent_bad_filings_in_buy_now(tmp_path, monkeypatch):
+    """국내: 최근 90일 안 유상증자·CB 공시 종목 안 삼 / 미국: 직전 실적 SUE ≤ -2 종목 안 삼. 자료가 없으면 막지 않음."""
+    from autostock import discover as dc, filings
+    now = datetime(2026, 12, 24, 9, 0, tzinfo=filings.KST)
+    R = lambda s: {"symbol": s, "confidence": .9, "last": 10, "hard": "", "stop": 9, "target": 12, "horizon_days": 10, "thesis": "t", "theme": "t"}
+    rows = [R("111111"), R("222222"), R("333333"), R("BADQ"), R("GOOD")]
+    monkeypatch.setattr(filings, "FOLDER", None)
+    assert filings.guard(rows, now) == rows                          # 필터 꺼짐(폴더 없음) → 그대로
+    monkeypatch.setattr(filings, "FOLDER", str(tmp_path / "filings"))
+    assert filings.guard(rows, now) == rows                          # 아직 받은 자료 없음 → 막지 않음
+    filings._save("kr_bad.json", {"updated": now.isoformat(), "rows": {
+        "111111": {"date": "2026-12-20", "kind": "유상증자", "corp": "가", "title": "t"},
+        "222222": {"date": "2026-08-01", "kind": "전환사채 발행", "corp": "나", "title": "t"}}})       # 90일 넘음 → 삼
+    filings._save("us_bad.json", {"updated": now.isoformat(), "rows": {"BADQ": {"sue": -3.1, "end": "2026-09-30", "eps": .1, "eps_ly": .5}}})
+    g = {r["symbol"]: r for r in filings.guard(rows, now)}
+    assert g["111111"]["hard"] == "filing" and "유상증자" in g["111111"]["why"]
+    assert g["BADQ"]["hard"] == "filing" and "SUE -3.1" in g["BADQ"]["why"]
+    assert not g["222222"]["hard"] and not g["333333"]["hard"] and not g["GOOD"]["hard"]
+    calls = []
+    live = dc.Book(str(tmp_path / "l"), 1400, 1_000_000, 0.2, 5, lambda side, sym, qty, ref: calls.append(sym) or (qty, ref))
+    got = dc.buy_now(rows, live, now, n=5)
+    assert set(got) == {"222222", "333333", "GOOD"}
+    guarded = dc.chase_guard([R("BADQ")], lambda *a, **k: None)
+    assert dc.skip_reasons([R("BADQ")], guarded, live, got, .6)["BADQ"].startswith("직전 실적 크게 나쁨")
+
+
+def test_filings_sue_table():
+    from autostock import filings
+    now = datetime(2026, 12, 24, tzinfo=filings.KST)
+    qs = filings.quarters(now, 14)
+    assert qs[0] == "CY2026Q4" and qs[1] == "CY2026Q3" and qs[4] == "CY2025Q4" and qs[-1] == "CY2023Q3"
+    ends = {q: f"{q[2:6]}-{int(q[7]) * 3:02d}-28" for q in qs}
+    eps = {q: 1.0 + 0.01 * i * (1 if i % 2 else -1) for i, q in enumerate(reversed(qs))}   # 평소 변화는 작음
+    frames = {q: [] for q in qs}
+    for q in qs[1:]:                                               # 1: 최근 분기 크게 나쁨
+        frames[q].append({"cik": 1, "val": eps[q] - (2.0 if q == "CY2026Q3" else 0), "end": ends[q]})
+        frames[q].append({"cik": 2, "val": eps[q] + (0.5 if q == "CY2026Q3" else 0), "end": ends[q]})   # 2: 좋음
+    for q in qs[4:]:                                               # 3: 마지막 실적이 오래됨 (분기 끝이 135일 넘음)
+        frames[q].append({"cik": 3, "val": eps[q] - (2.0 if q == "CY2025Q4" else 0), "end": ends[q]})
+    for q in qs[1:5]:                                              # 4: 과거 자료가 적음 (비교할 변화 4개 미만)
+        frames[q].append({"cik": 4, "val": eps[q], "end": ends[q]})
+    t = filings.sue_table(frames, now)
+    assert t[1]["sue"] <= -2 and t[2]["sue"] > 2 and 3 not in t and 4 not in t
+    assert t[1]["end"] == ends["CY2026Q3"]
+
+
+def test_filings_refresh_kr_and_us_with_fake_sources(tmp_path, monkeypatch):
+    from autostock import filings
+    monkeypatch.setattr(filings, "FOLDER", str(tmp_path / "f"))
+    now = datetime(2026, 12, 24, 9, 0, tzinfo=filings.KST)
+
+    def row(cc, corp, title, date):
+        return (f"<tr><td>1</td><td><a href=\"javascript:openCorpInfoNew('{cc}', 'winCorpInfo', '/dsae001/selectPopup.ax');\">{corp}</a></td>"
+                f"<td><a href=\"/dsaf001/main.do?rcpNo=20261220000001\">{title}</a></td><td>{corp}</td><td>{date}</td><td></td></tr>")
+    pages = {"주요사항보고서(유상증자결정)": row("00000001", "가나전자", "주요사항보고서(유상증자결정)", "2026.12.20")
+             + row("00000002", "다라", "[기재정정]주요사항보고서(유상증자결정)", "2026.11.02")
+             + row("00000003", "마바", "주요사항보고서(유상증자결정)(자회사의 주요경영사항)", "2026.12.01")
+             + row("00000004", "비상장", "주요사항보고서(유상증자결정)", "2026.12.01") + "[총 4건]",
+             "주요사항보고서(전환사채권발행결정)": row("00000001", "가나전자", "주요사항보고서(전환사채권발행결정)", "2026.12.22") + "[총 1건]"}
+    popups = []
+    def popup(c):
+        popups.append(c)
+        return {"00000001": "<td>종목코드</td><td>111111</td>", "00000002": "종목코드 222222"}.get(c, "<td>종목코드</td><td></td>")
+    assert filings.refresh_kr(now, search=lambda rn, page: pages[rn] if page == 1 else "", popup=popup) == 2
+    rows = filings._load("kr_bad.json")["rows"]
+    assert rows["111111"]["kind"] == "전환사채 발행" and rows["111111"]["date"] == "2026-12-22"     # 더 최근 공시
+    assert rows["222222"]["kind"] == "유상증자" and "333333" not in rows                             # 자회사 공시는 뺌
+    assert popups.count("00000001") == 1                                                         # 종목코드는 한 번만 찾음
+    assert filings.bad("111111", now).startswith("12-22 전환사채 발행")
+
+    qs = filings.quarters(now, 14)
+    def get(url):
+        if url.endswith("company_tickers.json"):
+            return {"0": {"cik_str": 1, "ticker": "BADQ", "title": "x"}, "1": {"cik_str": 2, "ticker": "OKAY", "title": "y"}}
+        q = url.rsplit("/", 1)[1][:-5]
+        if q == "CY2026Q4" or "Basic" in url:
+            raise OSError("404")
+        i = qs.index(q)
+        bump = -3.0 if q == "CY2026Q3" else 0.0
+        return {"data": [{"cik": 1, "val": 1 + 0.02 * (i % 3) + bump, "end": f"{q[2:6]}-{int(q[7]) * 3:02d}-28"},
+                         {"cik": 2, "val": 1 + 0.02 * (i % 3), "end": f"{q[2:6]}-{int(q[7]) * 3:02d}-28"}]}
+    assert filings.refresh_us(now, get=get) == 1
+    assert list(filings._load("us_bad.json")["rows"]) == ["BADQ"] and filings.bad("OKAY", now) == ""

@@ -17,7 +17,7 @@ from datetime import date, datetime, timedelta
 from pydantic import BaseModel, Field
 
 from . import discover as us
-from . import market_hours
+from . import filings, market_hours
 
 log = logging.getLogger("discover_kr")
 KST = market_hours.KST
@@ -45,6 +45,7 @@ SYSTEM = """\
 - 뒤쫓아 사지 말 것: buy_below 는 지금 가격 이하의 '저점' 가격(원). 상한가 근처까지 이미 오른 종목은 제외
 - stop 은 buy_below 보다 낮게, target 은 buy_below 보다 높게 (원). 근거 없는 큰 목표 금지
 - 이미 보유·대기 중인 종목은 다시 추천하지 말 것
+- 최근 90일 안에 유상증자·전환사채 발행을 공시한 종목은 고르지 말 것: 서버가 안 삼 (12/23 백테스트: 그 뒤 지수보다 3~7% 약함)
 - 근거(thesis)는 한국어 두세 문장, 어떤 뉴스·공시에 근거했는지 포함
 - 검색은 뉴스·공시 확인에만 쓰세요. 현재가를 찾으려고 검색하지 마세요: 가격(buy_below·stop·target)은 아는 범위에서 대략 적으면
   되고, 서버가 실제 시세로 다시 맞춥니다. 종목코드(6자리)만은 정확해야 합니다.
@@ -396,9 +397,11 @@ NEWS_FROM = (7, 30)
 
 ALERT_SYSTEM = """\
 당신은 한국 주식(코스피·코스닥) 속보 담당 단타 트레이더입니다. 방금 나온 뉴스·공시 제목(DART 공시·경제 뉴스) 목록을 보고,
-국내 상장 종목을 몇 시간~며칠 동안 크게 움직일 '새로운' 사건(대형 수주·공급계약 공시, 무상증자, 자사주 소각, 인수합병,
-임상 결과·품목허가, 정부 정책·예산의 직접 수혜, 실적 서프라이즈 등)이 있는지 판단하고, 있으면 지금 바로 살 종목을 0~3개 고르세요.
+국내 상장 종목을 몇 시간~며칠 동안 크게 움직일 '새로운' 사건(자기주식 취득, 인수합병, 임상 결과·품목허가,
+정부 정책·예산의 직접 수혜 등)이 있는지 판단하고, 있으면 지금 바로 살 종목을 0~3개 고르세요.
 빨리 사는 게 중요하므로 웹 검색 없이 제목과 알고 있는 지식으로 판단합니다.
+- 공급계약·수주, 주식 소각, 무상증자 공시와 그 기사는 사건이 아닙니다 (is_event=false): 12/23 백테스트(2016~2026 약 1만 건,
+  최근 60거래일은 공시 시각 기준)에서 공시 뜨고 1분 뒤에 사도 이미 반영된 뒤였고 그 뒤 평균 하락. 서버도 이런 매수는 막습니다.
 - 이미 며칠 된 이야기, 시황 요약, 의견 기사, 의미 없는 MOU·수상 소식은 사건이 아닙니다. 계약 금액이 매출 대비 작으면 사건이 아닙니다.
 - '[회사명 123456 오늘 +12%]' 처럼 시작하는 제목은 오늘 실제로 크게 움직이는 종목의 기사입니다 (몇 시간 전 기사일 수 있음).
   그 움직임의 원인이 며칠 더 이어질 재료면 사건으로 보세요 (전일보다 이미 25% 넘게 오른 종목은 서버가 알아서 안 삼).
@@ -407,7 +410,8 @@ ALERT_SYSTEM = """\
 - symbol 은 6자리 종목코드 (정확해야 함, 모르면 고르지 말 것).
 - confidence: '몇 시간~며칠 안에 오른다'는 확신 0~1. 애매하면 0.6 미만. 사건이 아니면 is_event=false, picks 는 빈 목록.
 - sells: 메시지 끝의 '지금 보유 중' 종목에 '그 회사 자체'의 분명하고 큰 악재가 '새로' 나왔을 때만 그 코드:
-  유상증자·CB/BW 대량 발행, 횡령·배임·회계 부정, 대형 실적 쇼크, 대형 소송·제재, 핵심 계약 해지, 상장폐지·거래정지 사유.
+  유상증자·CB/BW 대량 발행, 횡령·배임·회계 부정, 대형 실적 쇼크(잠정실적 적자·영업이익 급감 포함), 대형 소송·제재,
+  핵심 계약 해지, 상장폐지·거래정지 사유. (12/23 백테스트: 유상증자·CB·적자 실적 뒤 60거래일 동안 지수보다 3~8% 약함)
   주가 하락 기사, 증권사 의견, 시장·업종 전체 약세, 루머, 며칠 된 이야기는 악재가 아닙니다 → 빈 목록.
 - sell_confidence: 그 악재로 며칠 더 크게 떨어진다는 확신 0~1 (0.8 미만이면 서버가 안 팖, 애매하면 낮게).
 - 모든 설명은 한국어."""
@@ -451,6 +455,17 @@ def name_news(name_of: dict):
         items = us.parse_feed(us._get(url, 8), "구글 뉴스", time.time(), max_age_min=18 * 60)
         return [{**h, "tickers": [code]} for h in sorted(items, key=lambda h: -h["ts"])]
     return f
+
+
+def no_chase(rows: list[dict], headline: str) -> list[dict]:
+    """12/24 사용자 승인: 공급계약·수주·소각·무상증자 공시(와 그 기사)를 보고 사는 속보 매수는 막음 (filings.CHASE_RE).
+    제목이나 그 종목을 고른 이유에 그 말이 있으면 hard='filing_chase'."""
+    out = []
+    for r in rows:
+        if not r.get("hard") and filings.chase_hit(f"{headline} {r.get('thesis') or r.get('reason') or ''}"):
+            r = {**r, "hard": "filing_chase", "why": filings.CHASE_WHY[:40]}
+        out.append(r)
+    return out
 
 
 def news_watch_on(now: datetime) -> bool:
@@ -541,6 +556,7 @@ def news_step(cfg, folder: str, live_fn, now: datetime, fetch=None, screen=None,
         bought, guarded = [], rows
         if live:
             rows = verify_names(rows, (name_fn or _live["broker"].name))
+            rows = no_chase(rows, alert.headline)
             guarded = us.chase_guard(rows, quote_fn)
             bought = us.buy_now(guarded, live, now, n=3, min_conf=us.FAST_MIN_CONF)
             if bought:                                    # 12/9 사용자: 시간외도 바로 사 → 넥스트레이드 지정가로
