@@ -3411,3 +3411,14 @@ def test_filings_refresh_kr_and_us_with_fake_sources(tmp_path, monkeypatch):
                          {"cik": 2, "val": 1 + 0.02 * (i % 3), "end": f"{q[2:6]}-{int(q[7]) * 3:02d}-28"}]}
     assert filings.refresh_us(now, get=get) == 1
     assert list(filings._load("us_bad.json")["rows"]) == ["BADQ"] and filings.bad("OKAY", now) == ""
+
+
+def test_kr_morning_picks_skip_contract_filing_theses():
+    """12/24 사용자 승인: 아침 8시 국장 추천도 공급계약 공시를 근거로 고르지 않음 (프롬프트 + 서버)."""
+    from autostock import discover_kr as kr
+    assert "공급계약(단일판매·공급계약체결) 공시를 근거로 고르지 말 것" in kr.SYSTEM and "대형 수주·공급 계약 공시," not in kr.SYSTEM
+    rows = [{"symbol": "111111", "hard": "", "thesis": "12/23 1,200억 단일판매ㆍ공급계약체결 공시 (매출의 40%)"},
+            {"symbol": "222222", "hard": "", "thesis": "수주잔고 3년치, 선가 상승"},
+            {"symbol": "333333", "hard": "name", "thesis": "공급계약"}]
+    out = kr.no_contract(rows)
+    assert out[0]["hard"] == "filing_chase" and not out[1]["hard"] and out[2]["hard"] == "name"

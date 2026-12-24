@@ -33,7 +33,9 @@ SYSTEM = """\
 웹 검색으로 최근 2주 뉴스·공시(DART)·발표를 확인하고, 아래 조건을 지켜 후보를 반드시 5개 고르세요 (빈 목록 금지. 근거가 약하면 확신도를 낮게 적으면 됩니다).
 
 찾는 방향:
-- 대형 수주·공급 계약 공시, 실적 서프라이즈, 정부 정책(예산·규제 완화) 직접 수혜, 글로벌 빅테크·방산·조선·원전·전력기기·AI 반도체 공급망
+- 실적 서프라이즈, 정부 정책(예산·규제 완화) 직접 수혜, 글로벌 빅테크·방산·조선·원전·전력기기·AI 반도체 공급망
+- 공급계약(단일판매·공급계약체결) 공시를 근거로 고르지 말 것: 서버가 안 삼 (12/23 백테스트 2016~2026: 공시 뒤 사면
+  20일 동안 평균 -1.1%, 매출의 30% 넘는 큰 계약은 -4.6%. 이미 공시 날·다음 날 시가에 반영됨)
 - 미국 시장에서 밤사이 크게 움직인 테마의 한국 관련주 (예: 미국 원전주 급등 → 국내 원전 부품주)
 - 최근 1년 안에 상장한 기업 중 사업이 빠르게 크는 곳
 - 시가총액 상위 10위 안의 초대형주, 레버리지·인버스 ETF, 관리종목·거래정지·투자경고 종목, 스팩은 제외
@@ -305,6 +307,7 @@ def loop(cfg_fn, stop: threading.Event, every: float = 60, live_cfg_fn=None) -> 
                         live = live_book(live_cfg_fn) if live_cfg_fn else None
                         if live:
                             rows = verify_names(rows, _live["broker"].name)
+                            rows = no_contract(rows)
                             got = us.buy_now(rows, live, now)
                             log.info("국내 AI 실매수 대기 등록: %s", ", ".join(got) or "없음")
                     log.info("국내 AI 발굴 %s: 후보 %d개, 통과 %d개, 비용 약 $%.3f", key, len(rows), sum(r["ok"] for r in rows),
@@ -455,6 +458,16 @@ def name_news(name_of: dict):
         items = us.parse_feed(us._get(url, 8), "구글 뉴스", time.time(), max_age_min=18 * 60)
         return [{**h, "tickers": [code]} for h in sorted(items, key=lambda h: -h["ts"])]
     return f
+
+
+CONTRACT_RE = re.compile(r"공급계약|공급 계약|단일판매")
+
+
+def no_contract(rows: list[dict]) -> list[dict]:
+    """12/24 사용자 승인: 아침 8시 추천도 공급계약 공시를 근거로 산 종목은 안 삼 (근거 글에 공급계약·단일판매가 있으면).
+    '수주'는 조선·방산의 수주잔고처럼 긴 이야기에도 쓰여서 여기서는 안 막음 (속보 매수에서는 막음)."""
+    return [{**r, "hard": "filing_chase", "why": "공급계약 공시 근거는 안 삼"}
+            if not r.get("hard") and CONTRACT_RE.search(r.get("thesis") or "") else r for r in rows]
 
 
 def no_chase(rows: list[dict], headline: str) -> list[dict]:
