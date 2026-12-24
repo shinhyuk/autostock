@@ -106,16 +106,18 @@ def hold(C, w, every="M"):
     return W
 
 
-def core_rule(C, risk_off=None, lb=126, vix=None, target=None, base="QQQ", lev="TQQQ"):
+def core_rule(C, risk_off=None, lb=126, vix=None, target=None, base="QQQ", lev="TQQQ", fast=1):
     """지금 봇: autostock.core (QQQ 200일선, 20일 변동성 35% 맞춤, 0.3배 넘게 바뀔 때만).
     risk_off: 200일선 아래일 때 대신 들 자산 후보 (lb 일 수익이 가장 좋은 것, 0 이하면 현금).
     vix: 'off' = VIX 가 VIX3M 보다 높으면(공포 곡선 역전) 주식 0 / 'half' = 노출 절반.
-    target: 변동성 목표 바꿔 보기 (기본 core.TARGET_VOL)."""
+    target: 변동성 목표 바꿔 보기 (기본 core.TARGET_VOL).
+    fast: 추세 판단의 빠른 선. 1 = 가격 > 200일선 (12/23 까지 봇, 이 파일의 비교 기준) / 50 = 골든크로스 (12/24 부터 봇)."""
     from autostock import core
     qc = C[base].values
     W = pd.DataFrame(np.nan, C.index, [base, lev] + (risk_off or []))
     e, last = 0.0, None
-    old_t = core.TARGET_VOL
+    old_t, old_f = core.TARGET_VOL, core.FAST_N
+    core.FAST_N = fast
     if target:
         core.TARGET_VOL = target
     inv = (C["^VIX"] > C["^VIX3M"]).values if vix else None
@@ -134,7 +136,7 @@ def core_rule(C, risk_off=None, lb=126, vix=None, target=None, base="QQQ", lev="
                 W.iloc[i] = [row.get(c, 0.0) for c in W.columns]
                 last = row
     finally:
-        core.TARGET_VOL = old_t
+        core.TARGET_VOL, core.FAST_N = old_t, old_f
     return W
 
 
@@ -409,6 +411,7 @@ def main(folder):
     run("QQQ 그냥 보유", hold(C, {"QQQ": 1}, "Y"), "기준")
     run("60/40 (SPY 60·IEF 40, 월 1회)", hold(C, {"SPY": .6, "IEF": .4}), "기준")
     run("★ 지금 봇 핵심 규칙 (QQQ~TQQQ·200일선·변동성 35%)", core_rule(C), "기준")
+    run("12/24 봇 핵심 규칙 (골든크로스 50/200)", core_rule(C, fast=50), "기준")
     # 추세·자산배분
     run("Faber GTAA 5자산 10개월선", gtaa(C), "추세·자산배분")
     run("시계열 모멘텀 8자산 (사는 쪽만, 변동성 반비례)", tsmom(C), "추세·자산배분")

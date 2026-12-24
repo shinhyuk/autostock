@@ -93,6 +93,9 @@ def main(folder):
     C2["QQQ"] = px
     b, _ = W.simulate(R2, cash, W.core_rule(C2), W.START)
     print(f"검산: vt_rule {W.stats(a)['cagr'] * 100:+.2f}% vs core_rule {W.stats(b)['cagr'] * 100:+.2f}%", file=sys.stderr)
+    a, _ = W.simulate(R2, cash, vt_rule(px, "gc"), W.START)
+    b, _ = W.simulate(R2, cash, W.core_rule(C2, fast=50), W.START)
+    print(f"검산 (12/24 봇 골든크로스): vt_rule {W.stats(a)['cagr'] * 100:+.2f}% vs core_rule {W.stats(b)['cagr'] * 100:+.2f}%", file=sys.stderr)
 
     run("QQQ 그냥 보유", W.hold(C, {"QQQ": 1}, "Y"))
     run("★ 지금 핵심 규칙 (가격>200일선, 변동성 35%)", vt_rule(px))

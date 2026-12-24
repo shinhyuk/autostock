@@ -3134,6 +3134,14 @@ def test_core_signal_and_weights():
     assert s1["above"] and 0.8 < s1["raw"] < 1.4
     assert core.signal(wig, prev_e=s1["raw"] + 0.2)["e"] == round(s1["raw"] + 0.2, 3)   # 0.3 안쪽 변화는 그대로
     assert core.signal(up[:100])["e"] == 0                              # 자료 부족
+    # 12/24: 추세 = 50일선 > 200일선 (골든크로스). 가격만 200일선을 넘은 V자 반등은 아직 안 삼, 상승 추세 속 짧은 급락은 계속 들고 감
+    v = [100 * 0.998 ** i for i in range(230)] + [100 * 0.998 ** 229 * 1.012 ** i for i in range(1, 31)]
+    sv = core.signal(v)
+    assert v[-1] > sv["sma"] and sv["fast"] < sv["sma"] and not sv["above"] and sv["e"] == 0
+    assert "50일선" in sv["why"] and "하락 추세" in sv["why"]
+    dip = up[:240] + [up[239] * 0.985 ** i for i in range(1, 21)]
+    sd = core.signal(dip)
+    assert dip[-1] < sd["sma"] < sd["fast"] and sd["above"] and sd["e"] > 0
 
 
 def test_core_plan_sells_first_and_only_own():

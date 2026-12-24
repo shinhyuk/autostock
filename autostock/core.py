@@ -1,13 +1,17 @@
 """핵심 ETF 전략 (12/12 사용자: '최대 수익이 나도록 알고리즘·종목 전체 개선').
 
-백테스트(research/maxret.py, 2001~2026-12, 닷컴 후반·2008·2020·2022 포함)에서 고른 규칙:
-  - QQQ 가 200일선 아래면 주식 0% → 전부 SGOV(초단기 미국 국채, 사실상 현금 + 이자).
-  - 200일선 위면 '노출 배수' e = 목표 변동성 35% ÷ QQQ 최근 20일 변동성 (최대 3배).
-      e ≤ 1: QQQ e, 나머지 SGOV  /  e > 1: QQQ 와 TQQQ(3배) 를 섞어 e 배 (TQQQ 비중 = (e-1)/2).
-  - 매매 횟수를 줄이려고 e 가 지금보다 0.3 넘게 바뀌거나 200일선 위아래가 바뀔 때만 다시 맞춘다.
-  결과: 연 +14.9%, 최대 낙폭 -45% (같은 기간 QQQ 보유 연 +10.4%, 낙폭 -70%). 하루 늦게 매매해도 +15.3%.
+규칙 (12/24 부터 — 사용자 "최고의 전략으로 반영해"):
+  - 추세: QQQ 50일선이 200일선 위(골든크로스)면 상승, 아래(데드크로스)면 하락.
+      12/23 까지는 'QQQ 가격 > 200일선' 이었음. 세계 전략 40여 개 비교(research/world_bt.py, world_core.py, 1994~2026)에서
+      추세 판단만 골든크로스로 바꾼 것이 1등: 실제 수수료 0.25% 로 연 +16.8% → +21.5%, 최대 낙폭 -57% → -50%,
+      매매 횟수 절반 (가격이 200일선 근처에서 들락날락하는 헛신호가 적음). 60개 자산 중 47개에서도 같은 방향.
+      대가: 급락 뒤 빨리 반등하는 해에는 늦게 들어감 (2025 -16%p).
+  - 하락 추세면 이 전략은 주식 0%.
+  - 상승 추세면 '노출 배수' e = 목표 변동성 35% ÷ QQQ 최근 20일 변동성 (최대 3배).
+      e ≤ 1: QQQ e  /  e > 1: QQQ 와 TQQQ(3배) 를 섞어 e 배 (TQQQ 비중 = (e-1)/2).
+  - 매매 횟수를 줄이려고 e 가 지금보다 0.3 넘게 바뀌거나 추세가 바뀔 때만 다시 맞춘다.
   변동성이 낮은 상승장에서 비중을 키우고, 출렁이거나 하락 추세면 줄이는 규칙 (변동성 관리: Moreira & Muir 2017).
-  12/22 GitHub 인기 AI 트레이딩 방식으로 만든 에이전트 12개 비교(research/agents_bt.py, 2011~2026)에서도 1등 (연 +20.9%, QQQ 보유 +18.0%).
+  이전 비교: 12/12 maxret(2001~2026) 1등, 12/22 GitHub AI 트레이딩 에이전트 12개(2011~2026) 1등.
 
 12/22 바꿈 (12/17 사용자 '안전금액 하지 마라, 다 AI 가 써'): SGOV 는 안 산다. 하락 추세(e=0)면 이 전략 몫 전부,
   e<1 이면 남는 몫을 AI 종목 매매가 쓴다 (ai_room). 상승 추세로 돌아서면 AI 종목이 팔리는 대로 돈이 이쪽으로 옮겨 온다.
@@ -30,6 +34,7 @@ from . import market_hours
 
 log = logging.getLogger("core")
 TARGET_VOL, VOL_WIN, SMA_N, CAP, STEP = 0.35, 20, 200, 3.0, 0.3
+FAST_N = 50                                    # 12/24: 추세 = 50일선 > 200일선 (골든크로스)
 BASE, LEV, SAFE = "QQQ", "TQQQ", "SGOV"
 RUN_FROM, RUN_TO = (15, 50), (15, 58)          # ET, 정규장 마감 직전
 CASH_USE = 0.98
@@ -64,21 +69,22 @@ def _log(data_dir: str, row: dict) -> None:
 
 
 def signal(closes: list[float], prev_e: float = 0.0) -> dict:
-    """일봉 종가(마지막 = 오늘 지금가) → {e, raw, sma, vol, above}. 자료가 모자라면 e=0."""
+    """일봉 종가(마지막 = 오늘 지금가) → {e, raw, sma, fast, vol, above}. above = 상승 추세(골든크로스). 자료가 모자라면 e=0."""
     if len(closes) < SMA_N + 1:
-        return {"e": 0.0, "raw": 0.0, "sma": None, "vol": None, "above": False, "why": "자료 부족"}
+        return {"e": 0.0, "raw": 0.0, "sma": None, "fast": None, "vol": None, "above": False, "why": "자료 부족"}
     sma = sum(closes[-SMA_N:]) / SMA_N
+    fast = sum(closes[-FAST_N:]) / FAST_N
     r = [closes[i] / closes[i - 1] - 1 for i in range(len(closes) - VOL_WIN, len(closes))]
     m = sum(r) / len(r)
     vol = math.sqrt(sum((x - m) ** 2 for x in r) / len(r)) * math.sqrt(252)
-    above = closes[-1] > sma
+    above = fast > sma
     raw = min(CAP, TARGET_VOL / max(vol, 1e-3)) if above else 0.0
     e = raw
     if above and prev_e > 0 and abs(raw - prev_e) <= STEP:
         e = prev_e                                     # 작은 변화는 무시 (매매 비용)
-    return {"e": round(e, 3), "raw": round(raw, 3), "sma": round(sma, 2), "vol": round(vol, 4), "above": above,
-            "why": (f"QQQ {closes[-1]:.2f} > 200일선 {sma:.2f} · 20일 변동성 {vol * 100:.0f}% → {e:.2f}배"
-                    if above else f"QQQ {closes[-1]:.2f} < 200일선 {sma:.2f} → 주식 0%, 전부 {SAFE}")}
+    return {"e": round(e, 3), "raw": round(raw, 3), "sma": round(sma, 2), "fast": round(fast, 2), "vol": round(vol, 4), "above": above,
+            "why": (f"QQQ 50일선 {fast:.2f} > 200일선 {sma:.2f} (상승 추세) · 20일 변동성 {vol * 100:.0f}% → {e:.2f}배"
+                    if above else f"QQQ 50일선 {fast:.2f} < 200일선 {sma:.2f} (하락 추세) → 이 전략은 주식 0%")}
 
 
 def weights(e: float) -> dict:
@@ -278,16 +284,16 @@ def card_html(data_dir: str, frac: float, quote_fn, e=None) -> str:
             f"<div class=s style='margin:6px 0'>{e((sig or {}).get('why', '시세 확인 중'))}</div>"
             + (f"<div class=s>지금 신호라면 이렇게 나눔 (매일 한국 05:50 · 여름 04:50 에 판단해 그때만 주문):</div>{rows}" if rows else "")
             + f"<div class=s>전략이 가진 것: {e(held)}</div>{last}"
-            "<div class=s style='opacity:.75'>규칙: QQQ 200일선 아래면 이 몫도 AI 가 씀. 위면 목표 변동성 35% ÷ 최근 20일 변동성만큼 QQQ~TQQQ(최대 3배). "
-            "백테스트 2001~2026: 연 +14.9% · 최대 낙폭 -45% (QQQ 보유 +10.4% · -70%) · "
-            "GitHub AI 트레이딩 방식 에이전트 12개와 비교(2011~2026)해도 1등 연 +20.9%</div></section>")
+            "<div class=s style='opacity:.75'>규칙: QQQ 50일선이 200일선 아래(데드크로스)면 이 몫도 AI 가 씀. 위(골든크로스)면 "
+            "목표 변동성 35% ÷ 최근 20일 변동성만큼 QQQ~TQQQ(최대 3배). "
+            "세계 전략 40여 개 비교(1994~2026, 수수료 0.25%) 1등: 연 +21.5% · 최대 낙폭 -50% (QQQ 보유 +14.2% · -83%)</div></section>")
 
 
 _SERIES: dict = {}
 
 
 def series(quote_fn, ttl: float = 600, n: int = 260) -> dict | None:
-    """화면 차트용: 최근 n 거래일 QQQ 종가와 200일선 (10분 캐시)."""
+    """화면 차트용: 최근 n 거래일 QQQ 종가, 200일선(s), 50일선(f) (10분 캐시)."""
     if _SERIES.get("at", 0) > time.time() - ttl:
         return _SERIES.get("v")
     v = None
@@ -301,8 +307,8 @@ def series(quote_fn, ttl: float = 600, n: int = 260) -> dict | None:
                 c.append(live["bars"][-1][4])
             elif live and live["bars"]:
                 c[-1] = live["bars"][-1][4]
-            sma = [sum(c[i - SMA_N + 1:i + 1]) / SMA_N if i >= SMA_N - 1 else None for i in range(len(c))]
-            v = {"c": c[-n:], "s": sma[-n:]}
+            ma = lambda k: [sum(c[i - k + 1:i + 1]) / k if i >= k - 1 else None for i in range(len(c))]   # noqa: E731
+            v = {"c": c[-n:], "s": ma(SMA_N)[-n:], "f": ma(FAST_N)[-n:]}
     except Exception:
         v = None
     _SERIES.update(at=time.time(), v=v)

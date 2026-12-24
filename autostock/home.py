@@ -1,6 +1,6 @@
 """새 첫 화면 '홈' (12/12 사용자: 페이지 전면 교체).
 
-한눈에: 총자산 → 지금 전략(공격/방어, QQQ·200일선 차트, 노출 배수, 비중) → 돈 배분(핵심 ETF · AI 종목 · 현금)
+한눈에: 총자산 → 지금 전략(공격/방어, QQQ·50/200일선 차트, 노출 배수, 비중) → 돈 배분(핵심 ETF · AI 종목 · 현금)
 → 보유 종목 → 최근 활동 → 봇 상태. 자세한 내용은 '보유' · 'AI' · '기록' 탭.
 """
 from __future__ import annotations
@@ -48,10 +48,11 @@ nav.tabs a.on{background:var(--card);color:var(--fg);box-shadow:0 1px 3px rgba(0
 .spark{width:100%;height:auto;display:block;margin:14px 0 4px}
 .spark .q{fill:none;stroke:var(--fg);stroke-width:1.8;stroke-linejoin:round}
 .spark .s{fill:none;stroke:var(--mut);stroke-width:1.3;stroke-dasharray:4 4}
+.spark .f{fill:none;stroke:var(--core);stroke-width:1.3;opacity:.8}
 .spark .a{opacity:.13}
 .spark text{font-size:10.5px;fill:var(--mut);font-family:inherit}
 .leg{display:flex;gap:14px;font-size:12px;color:var(--mut);flex-wrap:wrap}.leg i{display:inline-block;width:14px;border-top:2px solid var(--fg);vertical-align:middle;margin-right:5px}
-.leg i.d{border-top:2px dashed var(--mut)}
+.leg i.d{border-top:2px dashed var(--mut)}.leg i.f{border-top:2px solid var(--core);opacity:.8}
 .gauge{margin-top:16px}.gauge .tr{position:relative;height:10px;border-radius:999px;background:var(--track);overflow:hidden}
 .gauge .fl{position:absolute;left:0;top:0;bottom:0;border-radius:999px;background:linear-gradient(90deg,var(--core),color-mix(in srgb,var(--core) 55%,var(--ai)))}
 .gauge .tk{display:flex;justify-content:space-between;font-size:11.5px;color:var(--mut);margin-top:5px}
@@ -92,21 +93,23 @@ def _sym_color(s: str) -> str:
 
 
 def spark(ser: dict | None, mode: str) -> str:
-    """QQQ 1년 종가(실선)와 200일선(점선). 공격이면 초록, 방어면 주황으로 아래 면을 칠함."""
+    """QQQ 1년 종가(실선), 200일선(점선), 50일선(가는 실선). 공격이면 초록, 방어면 주황으로 아래 면을 칠함."""
     if not ser or not ser.get("c"):
         return ""
-    c, s = ser["c"], ser["s"]
-    vals = [x for x in c] + [x for x in s if x]
+    c, s, f = ser["c"], ser["s"], ser.get("f") or []
+    vals = [x for x in c] + [x for x in s if x] + [x for x in f if x]
     lo, hi = min(vals), max(vals)
     W, H, P = 320, 120, 4
     sx = lambda i: P + i * (W - 2 * P) / max(1, len(c) - 1)            # noqa: E731
     sy = lambda v: P + (hi - v) * (H - 2 * P - 12) / max(hi - lo, 1e-9)  # noqa: E731
     q = " ".join(f"{sx(i):.1f},{sy(v):.1f}" for i, v in enumerate(c))
     sm = " ".join(f"{sx(i):.1f},{sy(v):.1f}" for i, v in enumerate(s) if v)
+    fm = " ".join(f"{sx(i):.1f},{sy(v):.1f}" for i, v in enumerate(f) if v)
     col = "var(--core)" if mode == "atk" else "var(--warn)"
     area = f"{sx(0):.1f},{H - 12} " + q + f" {sx(len(c) - 1):.1f},{H - 12}"
-    return (f"<svg class=spark viewBox='0 0 {W} {H}' role=img aria-label='QQQ 1년 가격과 200일선'>"
-            f"<polygon class=a fill='{col}' points='{area}'/><polyline class=s points='{sm}'/><polyline class=q points='{q}'/>"
+    return (f"<svg class=spark viewBox='0 0 {W} {H}' role=img aria-label='QQQ 1년 가격, 50일선, 200일선'>"
+            f"<polygon class=a fill='{col}' points='{area}'/><polyline class=s points='{sm}'/>"
+            + (f"<polyline class=f points='{fm}'/>" if fm else "") + f"<polyline class=q points='{q}'/>"
             f"<circle cx='{sx(len(c) - 1):.1f}' cy='{sy(c[-1]):.1f}' r='3.5' fill='{col}'/>"
             f"<text x='{P}' y='{H - 1}'>1년 전</text><text x='{W - P}' y='{H - 1}' text-anchor=end>지금 {c[-1]:,.0f}</text></svg>")
 
@@ -202,7 +205,7 @@ def render_home(lc, cache: dict, ai_state: dict, quote_fn, activity: list[dict],
         head = "하락 추세 · 이 몫도 지금은 AI 종목 매매가 씀"
     ser = core.series(quote_fn)
     last = ser["c"][-1] if ser and ser.get("c") else None
-    sma = sig.get("sma")
+    sma, fast = sig.get("sma"), sig.get("fast")
     nxt = core.next_run_kst(now.astimezone(ET))
     w = core.weights(ex) if sig else {}
     names = {"QQQ": "QQQ · 나스닥100", "TQQQ": "TQQQ · 나스닥100 3배", "SGOV": "SGOV · 초단기 국채"}
@@ -212,21 +215,22 @@ def render_home(lc, cache: dict, ai_state: dict, quote_fn, activity: list[dict],
     kp = []
     kp.append(f"<div><div class=k>QQQ</div><div class='v num'>{last:,.2f}</div></div>" if last else
               "<div><div class=k>QQQ</div><div class=v>-</div></div>")
-    if last and sma:
-        kp.append(f"<div><div class=k>200일선과</div><div class='v num {'up' if last > sma else 'dn'}'>{(last / sma - 1) * 100:+.1f}%</div></div>")
+    if fast and sma:                                   # 12/24: 추세 = 50일선 vs 200일선 (골든크로스)
+        kp.append(f"<div><div class=k>50일선−200일선</div><div class='v num {'up' if fast > sma else 'dn'}'>{(fast / sma - 1) * 100:+.1f}%</div></div>")
     else:
-        kp.append("<div><div class=k>200일선과</div><div class=v>-</div></div>")
+        kp.append("<div><div class=k>50일선−200일선</div><div class=v>-</div></div>")
     kp.append(f"<div><div class=k>변동성</div><div class='v num'>{sig['vol'] * 100:.0f}%</div></div>" if sig.get("vol") else
               "<div><div class=k>변동성</div><div class=v>-</div></div>")
     wd = "월화수목금토일"
     when = (f"다음 판단 {nxt:%m/%d}({wd[nxt.weekday()]}) {nxt:%H:%M} · 미국 장 마감 10분 전에 하루 한 번만 사고팖" if nxt else "")
-    why = ("나스닥이 200일 평균선 위 = 상승 추세. 시장이 조용할수록 비중을 키움 (최대 3배)" if sig.get("above") else
-           "나스닥이 200일 평균선 아래 = 하락 추세. 다시 올라설 때까지 이 전략은 ETF 를 안 사고, 그 돈을 AI 종목 매매가 씀 (SGOV 안 삼)")
+    why = ("나스닥 50일 평균선이 200일 평균선 위(골든크로스) = 상승 추세. 시장이 조용할수록 비중을 키움 (최대 3배)" if sig.get("above") else
+           "나스닥 50일 평균선이 200일 평균선 아래(데드크로스) = 하락 추세. 50일선이 다시 올라설 때까지 이 전략은 ETF 를 안 사고, "
+           "그 돈을 AI 종목 매매가 씀")
     out.append("<h2 class=sec>지금 전략</h2><section class='card strat'>"
                f"<div class=lab><span>핵심 ETF 전략 · 봇 돈의 {frac * 100:.0f}%</span><span class='mode {mode}'>{label}</span></div>"
                f"<div class=head>{e(head)}</div><div class=why>{why}</div>"
                + spark(ser, "atk" if sig.get("above") else "def")
-               + "<div class=leg><span><i></i>나스닥(QQQ)</span><span><i class=d></i>200일 평균선</span></div>"
+               + "<div class=leg><span><i></i>나스닥(QQQ)</span><span><i class=f></i>50일 평균선</span><span><i class=d></i>200일 평균선</span></div>"
                + "<div class=hk>" + "".join(kp) + "</div>"
                + "<div class=gauge><div class=lab><span>투자 배수</span><span class=num>" + f"{ex:.2f}배</span></div>"
                + f"<div class=tr><div class=fl style='width:{min(ex, 3) / 3 * 100:.1f}%'></div></div>"
