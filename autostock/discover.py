@@ -25,7 +25,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from . import filings, market_hours
+from . import adapt, filings, market_hours
 
 log = logging.getLogger("discover")
 START_KRW = 10_000_000
@@ -589,7 +589,8 @@ class Book:
                     self.s["cash"] += pos["qty"] * px
                     pnl = (px / pos["entry"] - 1) * 100
                     self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "sell", "symbol": sym, "qty": pos["qty"], "price": px,
-                                              "pnl_pct": round(pnl, 2), "why": why, "entry": pos["entry"], "entry_ts": pos["ts"]})
+                                              "pnl_pct": round(pnl, 2), "why": why, "entry": pos["entry"], "entry_ts": pos["ts"],
+                                              "thesis": (pos.get("thesis") or "")[:100], "conf": pos.get("confidence")})   # 12/24: 자기 점검용
                     del self.s["positions"][sym]
             for o in [o for o in self.s["orders"] if o["symbol"] == sym]:
                 full = FULL_MSG.format(n=len(self.s["positions"]), m=self.max_pos)
@@ -615,6 +616,8 @@ class Book:
                             rg = None
                         if rg and not rg.get("above", True):
                             mult *= DOWN_MULT
+                    if self.trader:                           # 12/24: 자기 점검 — 이 방식(장전 추천·속보)이 최근 확실히 나쁘면 0.5배, 좋으면 1.25배
+                        mult *= adapt.mult(self.market, o.get("thesis"))
                     amount = min(eq * self.frac * mult, self.s["cash"], self.budget_usd * MAX_ONE_FRAC if self.trader else 1e18)
                     if o.get("all_in"):
                         amount = max(min(self.s["cash"], self.budget_usd if self.trader else 1e18), 0) * o.get("cash_frac", 1.0)
@@ -691,7 +694,7 @@ class Book:
                         self.s["cash"] -= qty * entry
                         pos = {"qty": qty, "entry": entry, "stop": o["stop"], "target": o["target"],
                                "ts": now.isoformat(), "until": (now + timedelta(days=o["horizon_days"])).isoformat(),
-                               "thesis": o["thesis"], "theme": o["theme"]}
+                               "thesis": o["thesis"], "theme": o["theme"], "confidence": o.get("confidence")}
                         if plan:                              # 실제 산 값으로 다시 계산
                             pl = rule_plan(entry, plan["atr"] / last if last else None)
                             pos.update(plan="trail", stop=pl["stop"], stop0=pl["stop"], atr=pl["atr"], high=entry,
@@ -1391,7 +1394,7 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                 if do_track:
                     book.s["tracked"] = time.time()
                 book.save()
-                ctx = book.context()
+                ctx = book.context() + ("\n\n" + adapt.brief("us") if adapt.brief("us") else "")   # 12/24: 지난 실계좌 성적을 보고 고르게
             if live_cfg_fn:
                 try:
                     lc_ = live_cfg_fn()

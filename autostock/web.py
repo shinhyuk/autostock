@@ -1036,13 +1036,13 @@ def render_log(cfg, token: str) -> str:
         hb = {}
     beats = ""
     for k, name in (("us", "미국 추천·매매"), ("news", "미국 속보 감시"), ("kr", "국내 추천·매매"), ("kr_news", "국내 속보 감시"),
-                    ("filings", "공시 필터 (안 살 종목)")):
+                    ("filings", "공시 필터 (안 살 종목)"), ("adapt", "자기 점검 (성적 보고 금액 조절)")):
         b = hb.get(k)
         if not b:
             beats += f"<div class=it><div class=l><b>{name}</b><div class=s>아직 기록 없음 (서버가 새 버전으로 바뀌는 중일 수 있음)</div></div><div class=r><span class=bd>?</span></div></div>"
             continue
         age = time.time() - b["ts"]
-        ok = age < (120 if "news" in k else 2400 if k == "filings" else 180)      # 공시 필터는 30분마다
+        ok = age < (120 if "news" in k else 2400 if k in ("filings", "adapt") else 180)      # 공시 필터·자기 점검은 30분마다
         beats += (f"<div class=it><div class=l><b>{name}</b><div class=s>{e(b['msg'])}</div></div><div class=r>"
                   f"<span class='bd {'win' if ok else 'loss'}'>{'동작 중' if ok else '멈춤?'} · {int(age)}초 전</span></div></div>")
     nu, nk = discover.next_run_kst(market_hours.now_et()), discover_kr.next_run(now)
@@ -1085,7 +1085,8 @@ def render_log(cfg, token: str) -> str:
             items.append(f"<div class=it><b>{d}</b></div>")
         items.append(f"<div class=it><div class=l><span class=s>{r['t']:%H:%M:%S}</span> <span class=bd>{r['mk']}</span> "
                      f"<span class='bd {r['tone']}'>{e(r['kind'])}</span><div class=s>{e(r['text'])}</div></div></div>")
-    return (f"<h2>지금 상태</h2><section class='card lst'>{beats}</section>"
+    from . import adapt
+    return (f"<h2>지금 상태</h2><section class='card lst'>{beats}</section>" + adapt.card_html(e) +
             f"<h2>일정</h2><section class=card>{sched}</section>{srcs}"
             f"<h2>최근 활동 {len(rows)}줄</h2><section class='card lst'>"
             + ("".join(items) or "<div class=it><span class=s>아직 기록 없음</span></div>") + "</section>")
@@ -1850,6 +1851,8 @@ def main() -> int:
                      daemon=True).start()
     from . import filings          # 12/24: 나쁜 공시 종목 목록 하루 한 번 (국내 유상증자·CB, 미국 실적 쇼크)
     threading.Thread(target=filings.loop, args=(lambda: config.load("paper"), threading.Event()), daemon=True).start()
+    from . import adapt            # 12/24: 자기 점검 — 끝난 거래 성적으로 방식별 금액 배수 조절 + AI 에 지난 성적 보여 줌
+    threading.Thread(target=adapt.loop, args=(lambda: config.load("paper"), threading.Event()), daemon=True).start()
     board.REC = board.Recorder(config.load("paper").data_dir)
     if soxl:
         from . import signals as sigbook

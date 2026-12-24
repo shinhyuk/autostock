@@ -3430,3 +3430,68 @@ def test_kr_morning_picks_skip_contract_filing_theses():
             {"symbol": "333333", "hard": "name", "thesis": "공급계약"}]
     out = kr.no_contract(rows)
     assert out[0]["hard"] == "filing_chase" and not out[1]["hard"] and out[2]["hard"] == "name"
+
+
+def test_adapt_grades_sources_and_adjusts_size_only_with_evidence(tmp_path, monkeypatch):
+    """12/24 사용자 '매일 보면서 적응형으로': 끝난 거래를 방식별로 채점 → 확실히 나쁘면 0.5배, 좋으면 1.25배, 12번 전엔 그대로."""
+    from autostock import adapt
+    now = datetime(2026, 12, 24, 16, 0, tzinfo=adapt.__dict__.get("KST") or timezone(timedelta(hours=9)))
+    d = tmp_path / "data"
+    (d / "discover_live").mkdir(parents=True)
+    (d / "discover_kr_live").mkdir(parents=True)
+    rows = []
+    for i in range(14):                                   # 미국 속보 매수: 14번, 대부분 손해 (예전 기록 → queue 에서 이유 찾기)
+        ts = (now - timedelta(days=30 - i)).isoformat()
+        rows.append({"ts": ts, "kind": "queue", "symbol": f"N{i}", "confidence": .8, "why": "[속보] 대형 계약"})
+        rows.append({"ts": ts, "kind": "sell", "symbol": f"N{i}", "pnl_pct": -3.0 + (i % 3), "why": "손절"})
+    for i in range(5):                                    # 미국 장전 추천: 5번뿐 → 판단 보류
+        rows.append({"ts": (now - timedelta(days=5)).isoformat(), "kind": "sell", "symbol": f"P{i}", "pnl_pct": 8.0, "why": "목표",
+                     "thesis": "AI 서버 수요", "conf": .7})
+    rows.append({"ts": (now - timedelta(days=200)).isoformat(), "kind": "sell", "symbol": "OLD", "pnl_pct": -50, "why": "x", "thesis": "[속보] x"})
+    (d / "discover_live" / "trades.jsonl").write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    kr = [{"ts": (now - timedelta(days=10 - i)).isoformat(), "kind": "sell", "symbol": f"{i:06d}", "pnl_pct": 3.0 + (i % 4), "why": "목표",
+           "thesis": "반도체 수출"} for i in range(13)]
+    (d / "discover_kr_live" / "trades.jsonl").write_text("\n".join(json.dumps(r) for r in kr), encoding="utf-8")
+
+    monkeypatch.setattr(adapt, "FOLDER", None)
+    assert adapt.mult("us", "[속보] x") == 1.0 and adapt.brief("us") == ""        # 서버 밖: 아무것도 안 바꿈
+    st = adapt.review(str(d), now)
+    assert st["seg"]["us:news"]["n"] == 14 and st["seg"]["us:news"]["mult"] == 0.5          # 200일 전 거래는 빠짐
+    assert st["seg"]["us:pick"]["n"] == 5 and st["seg"]["us:pick"]["mult"] == 1.0           # 표본 부족
+    assert st["seg"]["kr:pick"]["mult"] == 1.25 and st["seg"]["kr:news"]["n"] == 0
+    assert "속보 매수: 14번 중" in st["brief"]["us"] and "크게 진 거래" in st["brief"]["us"] and "N0" in st["brief"]["us"]
+    monkeypatch.setattr(adapt, "FOLDER", str(d / "adapt"))
+    changed = adapt.save(st)
+    assert len(changed) == 2 and any("속보 매수: 1.0배 → 0.5배" in c for c in changed)
+    assert adapt.save(st) == [] and len(adapt.history()) == 1                     # 안 바뀌면 기록 안 늘어남
+    assert adapt.mult("us", "[속보] 새 계약") == 0.5 and adapt.mult("us", "실적 개선") == 1.0 and adapt.mult("kr", "x") == 1.25
+    assert "속보 매수" in adapt.brief("us")
+    html = adapt.card_html(lambda x: x)
+    assert "봇 자기 점검" in html and "금액 0.5배" in html and "최근에 스스로 바꾼 것" in html
+
+
+def test_adapt_multiplier_applies_to_live_buys_and_sell_log_keeps_thesis(tmp_path, monkeypatch):
+    from autostock import adapt, discover as dc
+    monkeypatch.setattr(adapt, "FOLDER", str(tmp_path / "adapt"))
+    os_ = __import__("os")
+    os_.makedirs(adapt.FOLDER)
+    seg = {"us:news": {"mult": 0.5, "n": 20, "win": 3, "avg": -2, "t": -2, "why": "x"}, "us:pick": {"mult": 1.0, "n": 0, "win": 0, "avg": 0, "t": 0, "why": "y"}}
+    with open(os_.path.join(adapt.FOLDER, "state.json"), "w", encoding="utf-8") as f:
+        json.dump({"seg": seg, "brief": {}}, f)
+    bought = []
+    def trader(side, sym, qty, ref):
+        bought.append((side, sym, qty)); return (qty, ref)
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=ET)
+    sizes = {}
+    for thesis in ("[속보] 대형 계약", "실적 개선"):
+        live = dc.Book(str(tmp_path / thesis[:2]), 1400, 10_000_000, 0.2, 5, trader)
+        live.s["orders"].append({"symbol": "AAA", "buy_below": 10.0, "stop": 9.0, "target": 13.0, "horizon_days": 10, "ts": now.isoformat(),
+                                 "expires": (now + timedelta(days=2)).isoformat(), "thesis": thesis, "theme": "t", "confidence": .75})
+        live.step(now, quote_fn=lambda s, *a, **k: {"meta": {"chartPreviousClose": 10}, "bars": [(now.timestamp(), 10, 10, 10, 10, 1)]})
+        sizes[thesis] = live.s["positions"]["AAA"]["qty"]
+        assert live.s["positions"]["AAA"]["confidence"] == .75
+    assert sizes["[속보] 대형 계약"] * 2 == pytest.approx(sizes["실적 개선"], abs=1)
+    later = now + timedelta(hours=1)
+    live.step(later, quote_fn=lambda s, *a, **k: {"meta": {"chartPreviousClose": 10}, "bars": [(later.timestamp(), 7, 7, 7, 7, 1)]})
+    sell = [json.loads(l) for l in open(live.p("trades.jsonl"), encoding="utf-8") if '"sell"' in l][-1]
+    assert sell["thesis"] == "실적 개선" and sell["conf"] == .75 and sell["pnl_pct"] < 0

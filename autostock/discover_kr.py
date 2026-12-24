@@ -17,7 +17,7 @@ from datetime import date, datetime, timedelta
 from pydantic import BaseModel, Field
 
 from . import discover as us
-from . import filings, market_hours
+from . import adapt, filings, market_hours
 
 log = logging.getLogger("discover_kr")
 KST = market_hours.KST
@@ -289,7 +289,7 @@ def loop(cfg_fn, stop: threading.Event, every: float = 60, live_cfg_fn=None) -> 
                     book.save()
                 else:
                     key = ""
-                ctx = context(book)
+                ctx = context(book) + ("\n\n" + adapt.brief("kr") if adapt.brief("kr") else "")    # 12/24: 지난 실계좌 성적을 보고 고르게
             if key:
                 folder = book.dir
                 note_ = ""
