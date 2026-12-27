@@ -1048,7 +1048,7 @@ def test_chart_draws_range_without_bot_state(tmp_path, monkeypatch):
     from autostock.noise import NoiseBook
     store = webdata.BarStore(str(tmp_path / "b.json"))
     d0 = datetime.now(ET) - timedelta(days=1)
-    while d0.weekday() >= 5:
+    while d0.weekday() >= 5 or not market_hours.trading_day(d0.date()):    # 12/27: 휴장일(크리스마스)도 건너뜀
         d0 -= timedelta(days=1)
     t0 = d0.replace(hour=9, minute=30, second=0, microsecond=0)
     store.merge("SOXL", [Bar(t0 + timedelta(minutes=i), 40, 40 + (i % 5) / 10, 40 - (i % 3) / 10, 40, 1) for i in range(40)])
@@ -3394,17 +3394,24 @@ def test_filings_refresh_kr_and_us_with_fake_sources(tmp_path, monkeypatch):
              + row("00000002", "다라", "[기재정정]주요사항보고서(유상증자결정)", "2026.11.02")
              + row("00000003", "마바", "주요사항보고서(유상증자결정)(자회사의 주요경영사항)", "2026.12.01")
              + row("00000004", "비상장", "주요사항보고서(유상증자결정)", "2026.12.01") + "[총 4건]",
-             "주요사항보고서(전환사채권발행결정)": row("00000001", "가나전자", "주요사항보고서(전환사채권발행결정)", "2026.12.22") + "[총 1건]"}
+             "주요사항보고서(전환사채권발행결정)": row("00000001", "가나전자", "주요사항보고서(전환사채권발행결정)", "2026.12.22") + "[총 1건]",
+             "주요사항보고서(무상증자결정)": row("00000005", "사아", "주요사항보고서(무상증자결정)", "2026.12.01")
+             + row("00000002", "다라", "주요사항보고서(무상증자결정)", "2026.11.20")       # 유상증자(11/02, 90일)가 더 오래 막음
+             + row("00000006", "자차", "주요사항보고서(무상증자결정)", "2026.10.01") + "[총 3건]"}
     popups = []
     def popup(c):
         popups.append(c)
-        return {"00000001": "<td>종목코드</td><td>111111</td>", "00000002": "종목코드 222222"}.get(c, "<td>종목코드</td><td></td>")
-    assert filings.refresh_kr(now, search=lambda rn, page: pages[rn] if page == 1 else "", popup=popup) == 2
+        return {"00000001": "<td>종목코드</td><td>111111</td>", "00000002": "종목코드 222222", "00000005": "종목코드 555555",
+                "00000006": "종목코드 666666"}.get(c, "<td>종목코드</td><td></td>")
+    assert filings.refresh_kr(now, search=lambda rn, page: pages[rn] if page == 1 else "", popup=popup) == 4
     rows = filings._load("kr_bad.json")["rows"]
     assert rows["111111"]["kind"] == "전환사채 발행" and rows["111111"]["date"] == "2026-12-22"     # 더 최근 공시
     assert rows["222222"]["kind"] == "유상증자" and "333333" not in rows                             # 자회사 공시는 뺌
     assert popups.count("00000001") == 1                                                         # 종목코드는 한 번만 찾음
     assert filings.bad("111111", now).startswith("12-22 전환사채 발행")
+    assert rows["222222"]["kind"] == "유상증자" and filings.bad("222222", now).startswith("11-02 유상증자 공시 → 90일")
+    assert filings.bad("555555", now) == "12-01 무상증자 공시 → 60일 안 삼"          # 12/27: 무상증자는 60일
+    assert filings.bad("666666", now) == ""                                          # 10/01 무상증자: 60일 지남 → 삼
 
     qs = filings.quarters(now, 14)
     def get(url):

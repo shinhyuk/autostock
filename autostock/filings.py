@@ -25,7 +25,11 @@ from datetime import datetime, timedelta, timezone
 log = logging.getLogger("filings")
 FOLDER: str | None = None                 # loop() 가 data/filings 로 정함. None 이면 필터 꺼짐 (테스트 기본)
 KR_DAYS = 90                              # 유상증자·CB 공시 뒤 이 기간(달력일) 안 삼
-KR_REPORTS = (("주요사항보고서(유상증자결정)", "유상증자"), ("주요사항보고서(전환사채권발행결정)", "전환사채 발행"))
+KR_REPORTS = (("주요사항보고서(유상증자결정)", "유상증자"), ("주요사항보고서(전환사채권발행결정)", "전환사채 발행"),
+              ("주요사항보고서(무상증자결정)", "무상증자"))
+# 12/27 매일 점검 (research/kr_lagged.py): 무상증자 공시 10거래일 뒤 사서 20일 들면 대조군보다 -6.5%(t -4.7, 2016~21)·
+#   -11.6%(t -5.8, 2022~26), 30거래일 뒤도 -2.6%·-3.5%, 60거래일 뒤는 차이 없음 → 60일만 막음
+KR_DAYS_BY = {"무상증자": 60}
 US_SUE = -2.0
 US_DAYS = 135                             # 분기 끝 + 약 45일(10-Q 제출) + 90일
 CHASE_RE = re.compile(r"공급계약|단일판매|수주|소각|무상증자")
@@ -76,8 +80,9 @@ def bad(sym: str, now: datetime | None = None) -> str:
     now = now or datetime.now(KST)
     if re.fullmatch(r"\d{6}", sym or ""):
         r = (_load("kr_bad.json").get("rows") or {}).get(sym)
-        if r and (now.astimezone(KST).date() - datetime.fromisoformat(r["date"]).date()).days <= KR_DAYS:
-            return f"{r['date'][5:]} {r['kind']} 공시 → {KR_DAYS}일 안 삼"
+        days = KR_DAYS_BY.get((r or {}).get("kind"), KR_DAYS)
+        if r and (now.astimezone(KST).date() - datetime.fromisoformat(r["date"]).date()).days <= days:
+            return f"{r['date'][5:]} {r['kind']} 공시 → {days}일 안 삼"
         return ""
     r = (_load("us_bad.json").get("rows") or {}).get((sym or "").upper())
     if r:
@@ -139,7 +144,7 @@ def stock_code(corp_code: str, fetch=None) -> str:
 
 
 def refresh_kr(now: datetime, search=None, popup=None) -> int:
-    """최근 KR_DAYS 일 유상증자·CB 공시 (정정 포함, 철회·자회사 공시 뺌) → kr_bad.json."""
+    """최근 KR_DAYS 일 유상증자·CB·무상증자 공시 (정정 포함, 철회·자회사 공시 뺌) → kr_bad.json. 종목마다 가장 오래 막는 공시 하나."""
     d1 = now.astimezone(KST).date()
     d0 = d1 - timedelta(days=KR_DAYS)
     search = search or (lambda rn, page: _req("https://dart.fss.or.kr/dsab007/detailSearch.ax", {
@@ -155,8 +160,9 @@ def refresh_kr(now: datetime, search=None, popup=None) -> int:
                 if "철회" in r["title"] or "자회사" in r["title"]:
                     continue
                 code = stock_code(r["corp_code"], popup)
-                if code and (code not in rows or r["date"] > rows[code]["date"]):
-                    rows[code] = {"date": r["date"], "kind": kind, "corp": r["corp"], "title": r["title"][:60]}
+                until = (datetime.fromisoformat(r["date"]) + timedelta(days=KR_DAYS_BY.get(kind, KR_DAYS))).date().isoformat()
+                if code and (code not in rows or until > rows[code]["until"]):     # 가장 오래 막는 공시를 남김
+                    rows[code] = {"date": r["date"], "kind": kind, "corp": r["corp"], "title": r["title"][:60], "until": until}
             m = re.search(r"\[총 ([\d,]+)건\]", h)
             if not got or not m or page * 100 >= int(m.group(1).replace(",", "")):
                 break
