@@ -467,7 +467,8 @@ class Book:
             q_, px = got
             pos["qty"] -= q_; self.s["cash"] += q_ * px
             self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "sell_part", "symbol": sym, "qty": q_, "price": px,
-                                      "pnl_pct": round((px / pos["entry"] - 1) * 100, 2), "why": f"{label} 절반 매도"})
+                                      "pnl_pct": round((px / pos["entry"] - 1) * 100, 2), "why": f"{label} 절반 매도",
+                                      "entry": pos["entry"], "entry_ts": pos.get("ts")})
         return None, None
 
     def reconcile(self, acct, now: datetime) -> None:
@@ -497,7 +498,8 @@ class Book:
                 pos.pop("missing", None)
             elif q > 0:
                 self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "sell_part", "symbol": sym, "qty": pos["qty"] - q,
-                                          "price": hold[sym].get("last") or pos["entry"], "note": "계좌 수량에 맞춤"})
+                                          "price": hold[sym].get("last") or pos["entry"], "note": "계좌 수량에 맞춤",
+                                          "entry": pos["entry"], "entry_ts": pos.get("ts")})
                 self.s["cash"] += (pos["qty"] - q) * (hold[sym].get("last") or pos["entry"])
                 pos["qty"] = q
             else:
@@ -583,7 +585,8 @@ class Book:
                         q_, px = got
                         if q_ < pos["qty"]:
                             pos["qty"] -= q_; self.s["cash"] += q_ * px
-                            self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "sell_part", "symbol": sym, "qty": q_, "price": px})
+                            self.log("trades.jsonl", {"ts": now.isoformat(), "kind": "sell_part", "symbol": sym, "qty": q_, "price": px,
+                                                                     "why": f"{why} (일부 체결)", "entry": pos["entry"], "entry_ts": pos.get("ts")})
                             why = None
                 if why:
                     self.s["cash"] += pos["qty"] * px

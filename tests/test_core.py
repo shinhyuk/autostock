@@ -3502,3 +3502,19 @@ def test_adapt_multiplier_applies_to_live_buys_and_sell_log_keeps_thesis(tmp_pat
     live.step(later, quote_fn=lambda s, *a, **k: {"meta": {"chartPreviousClose": 10}, "bars": [(later.timestamp(), 7, 7, 7, 7, 1)]})
     sell = [json.loads(l) for l in open(live.p("trades.jsonl"), encoding="utf-8") if '"sell"' in l][-1]
     assert sell["thesis"] == "실적 개선" and sell["conf"] == .75 and sell["pnl_pct"] < 0
+
+
+def test_partial_sells_show_in_past_trades_and_realized_pnl():
+    from autostock import web
+    ts = "2026-12-29T09:34:00-05:00"
+    log = [{"kind": "buy", "symbol": "AAA", "qty": 20, "price": 8.0, "ts": "2026-12-20T10:00:00-05:00"},
+           {"kind": "sell_part", "symbol": "AAA", "qty": 10, "price": 10.0, "pnl_pct": 25.0, "why": "[장전 점검] 절반 매도", "ts": ts},
+           {"kind": "sell_part", "symbol": "BBB", "qty": 1, "price": 9.0, "pnl_pct": -10.0, "why": "x", "ts": ts},      # 매수 기록 없음 → 수익률로 계산
+           {"kind": "sell_part", "symbol": "CCC", "qty": 1, "price": 9.0, "ts": ts},                                     # 알 길이 없음 → 뺌
+           {"kind": "sell", "symbol": "AAA", "qty": 10, "price": 7.0, "entry": 8.0, "pnl_pct": -12.5, "why": "손절", "ts": ts}]
+    rows = web.sold_rows(log)
+    assert [r["symbol"] for r in rows] == ["AAA", "BBB", "AAA"]
+    assert rows[1]["entry"] == pytest.approx(10.0)
+    assert sum((r["price"] - r["entry"]) * r["qty"] for r in rows) == pytest.approx(20 - 1 - 10)
+    assert web.sold_count(rows) == "1번 중 0번 이익 · 일부 매도 2번"
+    assert web.sold_qty(rows[0]) == " · 10주 (일부)" and "9일 보유" in web.sold_when(rows[0])

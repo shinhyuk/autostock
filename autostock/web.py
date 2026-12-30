@@ -754,7 +754,7 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "home", 
                 trades = [json.loads(x) for x in f if x.strip()]
         except FileNotFoundError:
             pass
-    sells = [t for t in trades if t.get("kind") == "sell"]
+    sells = sold_rows(trades)
     open_pl = sum((prices.get(s_, p["entry"]) - p["entry"]) * p["qty"] for s_, p in st["positions"].items())
     real_pl = sum((t["price"] - t["entry"]) * t["qty"] for t in sells)
 
@@ -869,12 +869,11 @@ def render_ai(cfg, token: str, now: datetime | None = None, view: str = "home", 
     if sells:
         items = "".join(f"<div class=it>{_logo(t['symbol'])}<div class=nm><div class=n>{e(t['symbol'])} "
                         f"<span class='bd {FIRST.get(t['why'], ('', ''))[0]}'>{FIRST.get(t['why'], ('', e(t['why'])))[1]}</span></div>"
-                        f"<div class=s>{sold_when(t)} · ${t['entry']:.2f} → ${t['price']:.2f}</div></div>"
+                        f"<div class=s>{sold_when(t)}{sold_qty(t)} · ${t['entry']:.2f} → ${t['price']:.2f}</div></div>"
                         f"<div class=r><div class='v {cls(t['pnl_pct'])}'>{won((t['price'] - t['entry']) * t['qty'] * fx)}</div>"
                         f"<div class='s {cls(t['pnl_pct'])}'>{t['pnl_pct']:+.1f}%</div></div></div>"
                         for t in sells[::-1])
-        n, w = len(sells), sum(t["pnl_pct"] > 0 for t in sells)
-        out.append(f"<h2>지난 매매 · 미국 · {n}번 중 {w}번 이익</h2><section class='card tl'>{items}</section>")
+        out.append(f"<h2>지난 매매 · 미국 · {sold_count(sells)}</h2><section class='card tl'>{items}</section>")
     elif lb:
         out.append("<h2>지난 매매 · 미국</h2><section class='card tl'><div class=it><span class=s>아직 없음</span></div></section>")
     if kr.get("sells"):
@@ -1152,17 +1151,16 @@ def render_kr(cfg, lc, view: str, parts: bool = False, cache: dict | None = None
         res["orders"] = f"<h2>주문 중 · 국내</h2><section class='card tl'>{items}</section>"
     try:
         with open(lb.p("trades.jsonl"), encoding="utf-8") as f:
-            sells = [t for t in (json.loads(x) for x in f if x.strip()) if t.get("kind") == "sell"]
+            sells = sold_rows([json.loads(x) for x in f if x.strip()])
     except (FileNotFoundError, AttributeError):
         sells = []
     if sells:
         res["realized"] = sum((t["price"] - t["entry"]) * t["qty"] for t in sells)
-        n, wn = len(sells), sum(t["pnl_pct"] > 0 for t in sells)
         items = "".join(f"<div class=it>{_logo_kr(t['symbol'], t.get('name') or '')}<div class=nm><div class=n>{e(t.get('name') or t['symbol'])} <span class=bd>{e(t.get('why', ''))}</span></div>"
-                        f"<div class=s>{sold_when(t)} · {w(t['entry'])} → {w(t['price'])}</div></div>"
+                        f"<div class=s>{sold_when(t)}{sold_qty(t)} · {w(t['entry'])} → {w(t['price'])}</div></div>"
                         f"<div class=r><div class='v {cls(t['pnl_pct'])}'>{sg((t['price'] - t['entry']) * t['qty'])}</div>"
                         f"<div class='s {cls(t['pnl_pct'])}'>{t['pnl_pct']:+.1f}%</div></div></div>" for t in sells[::-1][:10])
-        res["sells"] = f"<h2>지난 매매 · 국내 · {n}번 중 {wn}번 이익</h2><section class='card tl'>{items}</section>"
+        res["sells"] = f"<h2>지난 매매 · 국내 · {sold_count(sells)}</h2><section class='card tl'>{items}</section>"
     return res if parts else res["hold"] + res["orders"] + res["sells"]
 
 
@@ -1224,6 +1222,43 @@ def _meter(c: float, base: float) -> str:
     col = "var(--up)" if c >= base else "var(--mut)"
     return (f"<div class=mt><i style='width:{min(max(c, 0), 1) * 100:.0f}%;background:{col}'></i>"
             f"<u style='left:{base * 100:.0f}%'></u></div>")
+
+
+def sold_rows(trades: list[dict]) -> list[dict]:
+    """지난 매매 목록: 전량 매도 + 일부 매도 (12/30 사용자: 증권사 알림엔 매도인데 기록이 없음 → 절반 매도가 목록·실현 손익에서 빠져 있었음).
+    일부 매도 기록에는 산 가격이 없던 때가 있어 앞의 매수 기록에서 찾고, 없으면 수익률로 거꾸로 계산한다."""
+    buys, out = {}, []
+    for t in trades:
+        k, sym = t.get("kind"), t.get("symbol")
+        if k == "buy":
+            buys[sym] = t
+        elif k == "sell":
+            out.append(t)
+        elif k == "sell_part":
+            b, t = buys.get(sym) or {}, dict(t)
+            entry = t.get("entry") or b.get("price")
+            if not entry and t.get("pnl_pct") is not None:
+                entry = t["price"] / (1 + t["pnl_pct"] / 100)
+            if not entry:
+                continue
+            t.update(entry=entry, why=t.get("why") or t.get("note") or "일부 매도", part=True)
+            if t.get("pnl_pct") is None:
+                t["pnl_pct"] = round((t["price"] / entry - 1) * 100, 2)
+            if not t.get("entry_ts") and b.get("ts"):
+                t["entry_ts"] = b["ts"]
+            out.append(t)
+    return out
+
+
+def sold_count(sells: list[dict]) -> str:
+    """이익 횟수는 끝난 거래(전량 매도)만 세고, 일부 매도는 따로 적는다."""
+    full = [t for t in sells if not t.get("part")]
+    k = len(sells) - len(full)
+    return f"{len(full)}번 중 {sum(t['pnl_pct'] > 0 for t in full)}번 이익" + (f" · 일부 매도 {k}번" if k else "")
+
+
+def sold_qty(t: dict) -> str:
+    return f" · {t['qty']}주" + (" (일부)" if t.get("part") else "")
 
 
 def sold_when(t: dict) -> str:
