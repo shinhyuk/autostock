@@ -1605,7 +1605,9 @@ NEWS_EVERY = 20                  # 초 (따로 도는 감시 스레드)
 NEWS_PER_POLL = 3                # 한 번에 훑는 야후 검색어 수 (돌아가며 → 같은 검색어는 약 80초마다)
 NEWS_MAX_AGE_MIN = 90            # 이보다 오래된 기사는 속보로 안 봄
 EVENT_MAX_PER_DAY = 10
-CHASE_MAX = 0.25                 # 전일 종가보다 이미 25% 넘게 오른 종목은 뒤쫓지 않음 (exits.py: +25%↑ 다음 날 진입은 평균 +0.2%)
+CHASE_MAX = 0.15                 # 미국: 전일 종가보다 이미 15% 넘게 오른 종목은 뒤쫓지 않음 (12/31 gap_entry.py: +15~25% 로 시작한 종목은
+                                 # 네 기간 모두 당일 -1.1~-3.4%, 20일 뒤 IWM 대비 세 기간 -7~-8%. 전에는 25%)
+CHASE_MAX_KR = 0.25              # 국내는 따로 검증 전이라 그대로
 FAST_MIN_CONF = 0.6              # 속보 종목을 바로 사는 확신도
 FEEDS = (                        # (이름, 주소, 키워드로 거를지) — 보도자료는 하루 수천 건이라 시장을 움직일 만한 말이 있는 것만
     ("PR Newswire", "https://www.prnewswire.com/rss/news-releases-list.rss", True),
@@ -1629,7 +1631,7 @@ ALERT_SYSTEM = """\
 있는지 판단하고, 있으면 지금 바로 살 종목을 0~3개 고르세요. 빨리 사는 게 중요하므로 웹 검색 없이 제목과 알고 있는 지식으로 판단합니다.
 - 이미 며칠 된 이야기, 일반 시황 요약, 의견 기사, 작은 회사 홍보성 보도자료(의미 없는 제휴·수상·참가 소식)는 사건이 아닙니다.
 - '[ABC 오늘 +12%]' 처럼 시작하는 제목은 오늘 실제로 크게 움직이는 종목의 기사입니다 (몇 시간 전 기사일 수 있음). 그 움직임의
-  원인이 며칠 더 이어질 재료면 사건으로 보세요 (전일보다 이미 25% 넘게 오른 종목은 서버가 알아서 안 삼).
+  원인이 며칠 더 이어질 재료면 사건으로 보세요 (전일보다 이미 15% 넘게 오른 종목은 서버가 알아서 안 삼).
 - 고를 종목: 그 사건의 직접 당사자나 직접 수혜 기업만 (발표한 회사, 계약을 따낸 회사, 규제·정책의 직접 수혜 업종 대표 종목).
   제목 끝 [티커]는 기사에 나온 종목. 인수되는 회사는 인수 가격 근처에서 멈추므로 제외. 레버리지 ETF·장외(OTC)·주가 2달러 미만 제외.
 - confidence: '몇 시간~며칠 안에 오른다'는 확신 0~1. 애매하면 0.6 미만. 사건이 아니면 is_event=false, picks 는 빈 목록.
@@ -1817,8 +1819,9 @@ def screen_news(model: str, heads: list[dict], client=None, system: str = ALERT_
     return resp.parsed_output, u
 
 
-def chase_guard(rows: list[dict], quote_fn=chart) -> list[dict]:
-    """지금 가격(시간외 포함)으로 다시 확인하고, 전일 종가보다 이미 CHASE_MAX 넘게 오른 종목은 'hard=chased' 로 뺀다."""
+def chase_guard(rows: list[dict], quote_fn=chart, limit: float | None = None) -> list[dict]:
+    """지금 가격(시간외 포함)으로 다시 확인하고, 전일 종가보다 이미 limit(기본 CHASE_MAX) 넘게 오른 종목은 'hard=chased' 로 뺀다."""
+    limit = CHASE_MAX if limit is None else limit
     out = []
     for r in rows:
         d = quote_fn(r["symbol"], "1d", "5m", prepost=True) if r.get("last") else None
@@ -1826,7 +1829,7 @@ def chase_guard(rows: list[dict], quote_fn=chart) -> list[dict]:
             last = d["bars"][-1][4]
             prev = (d.get("meta") or {}).get("chartPreviousClose") or (d.get("meta") or {}).get("previousClose")
             r = {**r, "last": last}
-            if prev and last / prev - 1 > CHASE_MAX:
+            if prev and last / prev - 1 > limit:
                 r = {**r, "hard": "chased", "why": f"전일보다 이미 {(last / prev - 1) * 100:.0f}% 올라 안 삼"}
         out.append(r)
     return filings.guard(out)                         # 12/24: 나쁜 공시 종목도 여기서 표시 (안 산 이유 화면용)

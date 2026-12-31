@@ -571,7 +571,7 @@ def news_step(cfg, folder: str, live_fn, now: datetime, fetch=None, screen=None,
         if live:
             rows = verify_names(rows, (name_fn or _live["broker"].name))
             rows = no_chase(rows, alert.headline)
-            guarded = us.chase_guard(rows, quote_fn)
+            guarded = us.chase_guard(rows, quote_fn, limit=us.CHASE_MAX_KR)
             bought = us.buy_now(guarded, live, now, n=3, min_conf=us.FAST_MIN_CONF)
             if bought:                                    # 12/9 사용자: 시간외도 바로 사 → 넥스트레이드 지정가로
                 step_now(live, now, quote_fn)
