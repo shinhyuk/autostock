@@ -3520,12 +3520,12 @@ def test_partial_sells_show_in_past_trades_and_realized_pnl():
     assert web.sold_qty(rows[0]) == " · 10주 (일부)" and "9일 보유" in web.sold_when(rows[0])
 
 
-def test_chase_limit_us_15_kr_25(monkeypatch):
+def test_chase_limit_us_15_kr_10(monkeypatch):
     from autostock import discover as dc, filings
     monkeypatch.setattr(filings, "FOLDER", None)
     q = lambda px: (lambda *a, **k: {"meta": {"chartPreviousClose": 100}, "bars": [(0, px, px, px, px, 1)]})
     row = [{"symbol": "AAA", "last": 100, "hard": ""}]
     assert not dc.chase_guard(row, q(114))[0]["hard"]
     assert dc.chase_guard(row, q(116))[0]["hard"] == "chased"
-    assert not dc.chase_guard(row, q(116), limit=dc.CHASE_MAX_KR)[0]["hard"]
-    assert dc.chase_guard(row, q(126), limit=dc.CHASE_MAX_KR)[0]["hard"] == "chased"
+    assert not dc.chase_guard(row, q(109), limit=dc.CHASE_MAX_KR)[0]["hard"]
+    assert dc.chase_guard(row, q(111), limit=dc.CHASE_MAX_KR)[0]["hard"] == "chased"

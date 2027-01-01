@@ -1607,7 +1607,7 @@ NEWS_MAX_AGE_MIN = 90            # 이보다 오래된 기사는 속보로 안 �
 EVENT_MAX_PER_DAY = 10
 CHASE_MAX = 0.15                 # 미국: 전일 종가보다 이미 15% 넘게 오른 종목은 뒤쫓지 않음 (12/31 gap_entry.py: +15~25% 로 시작한 종목은
                                  # 네 기간 모두 당일 -1.1~-3.4%, 20일 뒤 IWM 대비 세 기간 -7~-8%. 전에는 25%)
-CHASE_MAX_KR = 0.25              # 국내는 따로 검증 전이라 그대로
+CHASE_MAX_KR = 0.10              # 국내: 10% (2027-01-01 gap_entry_kr.py: +10% 넘게 시작한 종목은 네 기간 모두 당일 -1.5~-3.9%, 20일 뒤 지수 대비 -4~-11%. 전에는 25%)
 FAST_MIN_CONF = 0.6              # 속보 종목을 바로 사는 확신도
 FEEDS = (                        # (이름, 주소, 키워드로 거를지) — 보도자료는 하루 수천 건이라 시장을 움직일 만한 말이 있는 것만
     ("PR Newswire", "https://www.prnewswire.com/rss/news-releases-list.rss", True),
