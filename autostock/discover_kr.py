@@ -309,7 +309,7 @@ def loop(cfg_fn, stop: threading.Event, every: float = 60, live_cfg_fn=None) -> 
                         if live:
                             rows = verify_names(rows, _live["broker"].name)
                             rows = no_contract(rows)
-                            got = us.buy_now(rows, live, now)
+                            got = us.buy_now(us.spike_guard(rows, chart), live, now)
                             log.info("국내 AI 실매수 대기 등록: %s", ", ".join(got) or "없음")
                     log.info("국내 AI 발굴 %s: 후보 %d개, 통과 %d개, 비용 약 $%.3f", key, len(rows), sum(r["ok"] for r in rows),
                              usage.get("usd", 0))

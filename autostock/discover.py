@@ -867,7 +867,7 @@ def seed_from_recent(folder: str, live: Book, now: datetime, quote_fn=chart, n: 
         if not d or not d["bars"]:
             continue
         fresh.append({**p, "last": d["bars"][-1][4], "hard": ""})
-    return buy_now(fresh, live, now, n)
+    return buy_now(spike_guard(fresh, quote_fn), live, now, n)
 
 
 def force_one(folder: str, live: Book, now: datetime, quote_fn=chart) -> list[str]:
@@ -1435,7 +1435,7 @@ def loop(cfg_fn, stop: threading.Event, every: float = 300, live_cfg_fn=None) ->
                         rows = Book(folder, cfg.usdkrw).add_picks(picks, usage, now)
                         live = live_book(live_cfg_fn) if live_cfg_fn else None
                         if live:
-                            got = buy_now(rows, live, now)
+                            got = buy_now(spike_guard(rows), live, now)
                             log.info("AI 발굴 실매수 대기 등록: %s", ", ".join(got) or "없음")
                     if live:                                  # 보유 종목 점검 (팔지 말지) — AI 호출은 잠금 밖에서
                         calls = preopen_calls(live, cfg.model, now, macro=picks.market_note)
@@ -1819,6 +1819,37 @@ def screen_news(model: str, heads: list[dict], client=None, system: str = ALERT_
     return resp.parsed_output, u
 
 
+SPIKE_MAX = 0.25                 # 2027-01-02 prevday_entry.py: 전날 25% 넘게 오른 종목을 다음 날 개장에 사면 20일 뒤 지수 대비
+                                 # 미국 -2~-10%, 국내 -5~-9% (2016~2026 네 기간 모두) → 추천·속보 모두 안 삼
+
+
+def daily_closes(sym: str, quote_fn=None) -> tuple[list[float], float | None]:
+    """(오늘 봉을 뺀 지난 종가들, 오늘 종가 또는 None). 날짜는 그 거래소 현지 날짜로 나눈다."""
+    d = (quote_fn or chart)(sym, "1mo", "1d")
+    if not d or not d["bars"]:
+        return [], None
+    off = (d.get("meta") or {}).get("gmtoffset") or 0
+    day = lambda t: int((t + off) // 86400)               # noqa: E731
+    today = day(time.time())
+    past = [b[4] for b in d["bars"] if day(b[0]) < today]
+    now_ = [b[4] for b in d["bars"] if day(b[0]) >= today]
+    return past, (now_[-1] if now_ else None)
+
+
+def spike_guard(rows: list[dict], quote_fn=None) -> list[dict]:
+    """직전 거래일(장이 열린 뒤면 오늘도) 하루에 SPIKE_MAX 넘게 오른 종목은 'hard=chased' 로 뺀다. 시세를 못 받으면 막지 않음."""
+    out = []
+    for r in rows:
+        if r.get("last") and not r.get("hard"):
+            past, cur = daily_closes(r["symbol"], quote_fn)
+            c = past[-2:] + ([cur] if cur else [])
+            up = max((b / a - 1 for a, b in zip(c, c[1:]) if a), default=0)
+            if up > SPIKE_MAX:
+                r = {**r, "hard": "chased", "why": f"직전 거래일 {up * 100:.0f}% 급등 → 안 삼"}
+        out.append(r)
+    return out
+
+
 def chase_guard(rows: list[dict], quote_fn=chart, limit: float | None = None) -> list[dict]:
     """지금 가격(시간외 포함)으로 다시 확인하고, 전일 종가보다 이미 limit(기본 CHASE_MAX) 넘게 오른 종목은 'hard=chased' 로 뺀다."""
     limit = CHASE_MAX if limit is None else limit
@@ -1829,10 +1860,13 @@ def chase_guard(rows: list[dict], quote_fn=chart, limit: float | None = None) ->
             last = d["bars"][-1][4]
             prev = (d.get("meta") or {}).get("chartPreviousClose") or (d.get("meta") or {}).get("previousClose")
             r = {**r, "last": last}
+            if not prev and (d.get("meta") or {}).get("nxt"):  # 국내 시간외 시세에는 전일 종가가 없어 이 확인이 통째로 빠지던 것 (2027-01-02)
+                past, _ = daily_closes(r["symbol"], quote_fn)
+                prev = past[-1] if past else None
             if prev and last / prev - 1 > limit:
                 r = {**r, "hard": "chased", "why": f"전일보다 이미 {(last / prev - 1) * 100:.0f}% 올라 안 삼"}
         out.append(r)
-    return filings.guard(out)                         # 12/24: 나쁜 공시 종목도 여기서 표시 (안 산 이유 화면용)
+    return filings.guard(spike_guard(out, quote_fn))                         # 12/24: 나쁜 공시 종목도 여기서 표시 (안 산 이유 화면용)
 
 
 def skip_reasons(rows: list[dict], guarded: list[dict], live, bought: list[str], min_conf: float) -> dict:

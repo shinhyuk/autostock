@@ -3529,3 +3529,27 @@ def test_chase_limit_us_15_kr_10(monkeypatch):
     assert dc.chase_guard(row, q(116))[0]["hard"] == "chased"
     assert not dc.chase_guard(row, q(109), limit=dc.CHASE_MAX_KR)[0]["hard"]
     assert dc.chase_guard(row, q(111), limit=dc.CHASE_MAX_KR)[0]["hard"] == "chased"
+
+
+def test_spike_guard_and_kr_after_hours_chase(monkeypatch):
+    import time as tm
+    from autostock import discover as dc, discover_kr as kr, filings
+    monkeypatch.setattr(filings, "FOLDER", None)
+    D, off = 86400, 9 * 3600
+    t0 = (int(tm.time() + off) // D) * D - off                        # 오늘 0시 (한국)
+    def daily(closes, today=None):
+        b = [(t0 - (len(closes) - i) * D + 9 * 3600, c, c, c, c, 1) for i, c in enumerate(closes)]
+        return {"meta": {"gmtoffset": off}, "bars": b + ([(t0 + 9 * 3600, today, today, today, today, 1)] if today else [])}
+    row = [{"symbol": "005930", "last": 100, "hard": ""}]
+    hard = lambda d: dc.spike_guard(row, lambda *a, **k: d)[0]["hard"]   # noqa: E731
+    assert hard(daily([100, 100, 130])) == "chased"                   # 전날 +30%
+    assert hard(daily([100, 100, 120])) == ""
+    assert hard(daily([100, 130, 130])) == ""                         # 그저께 급등은 안 막음
+    assert hard(daily([100, 130], today=131)) == "chased"             # 오늘 봉이 있어도 직전 거래일을 봄
+    assert hard(None) == "" and hard({"meta": {}, "bars": []}) == ""  # 시세 없으면 막지 않음
+    class B:
+        def __init__(self, px): self.px = px
+        def nxt_quote(self, c): return {"last": self.px, "ask": 0, "bid": 0}
+    for px, want in ((109, ""), (112, "chased")):                     # 시간외 시세에 전일 종가가 없어도 10% 확인이 됨
+        q = kr.nxt_chart(B(px), lambda *a, **k: daily([99, 100]))
+        assert dc.chase_guard(row, q, limit=dc.CHASE_MAX_KR)[0]["hard"] == want
